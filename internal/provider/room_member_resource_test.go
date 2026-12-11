@@ -203,6 +203,15 @@ func TestApplyMembershipReadFailure(t *testing.T) {
 			wantSeen: []string{"POST invite"},
 		},
 		{
+			// The member controls every other field of its own event, and a
+			// bad type there used to block the ban meant for it.
+			name:       "malformed member event still bans",
+			readStatus: http.StatusOK,
+			readBody:   `{"membership":"join","displayname":42,"avatar_url":["x"]}`,
+			user:       other, target: "ban",
+			wantSeen: []string{"POST ban"},
+		},
+		{
 			name:       "satisfied membership sends nothing",
 			readStatus: http.StatusOK,
 			readBody:   `{"membership":"join"}`,
@@ -259,5 +268,26 @@ func TestFailedReadFailsDestroy(t *testing.T) {
 	failedDestroy(&diags, "Membership cleanup on destroy failed", err)
 	if !diags.HasError() {
 		t.Fatalf("a failed read on destroy produced no error: %v", diags)
+	}
+}
+
+// TestReadMembershipIgnoresOtherFields covers the read that Read and
+// applyMembership share. Only membership is decoded, so a member event with a
+// badly typed field still gives its membership instead of failing every refresh.
+func TestReadMembershipIgnoresOtherFields(t *testing.T) {
+	handler := &memberServer{t: t, readStatus: http.StatusOK,
+		readBody: `{"membership":"join","displayname":42,"avatar_url":["x"],"is_direct":"yes"}`}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	mcli, err := mautrix.NewClient(srv.URL, "@bot:example.com", "token")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	mcli.DefaultHTTPRetries = 0
+
+	membership, found, err := readMembership(context.Background(), &Client{MX: mcli},
+		id.RoomID("!room:example.com"), id.UserID("@alice:example.com"))
+	if err != nil || !found || membership != "join" {
+		t.Fatalf("readMembership = (%q, %v, %v), want (\"join\", true, nil)", membership, found, err)
 	}
 }

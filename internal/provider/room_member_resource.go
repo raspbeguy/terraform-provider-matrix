@@ -101,6 +101,28 @@ func membershipSatisfiedBy(wanted, current string) bool {
 	return false
 }
 
+// membershipOnly is the one field of m.room.member that this resource reads.
+//
+// The rest of the content belongs to the member, and over federation to the
+// member's homeserver, so nothing guarantees its types. Decoded whole into
+// event.MemberEventContent, a displayname of 42 failed the read, and that
+// blocked the ban meant for the member who sent it. A field that is not
+// decoded cannot fail the read.
+type membershipOnly struct {
+	Membership event.Membership `json:"membership"`
+}
+
+// readMembership returns the membership of userID in roomID. found is false
+// when the homeserver holds no m.room.member event for that user.
+func readMembership(ctx context.Context, c *Client, roomID id.RoomID, userID id.UserID) (string, bool, error) {
+	var m membershipOnly
+	found, err := getState(ctx, c, roomID, event.StateMember, string(userID), &m)
+	if err != nil {
+		return "", false, err
+	}
+	return string(m.Membership), found, nil
+}
+
 func applyMembership(ctx context.Context, c *Client, roomID id.RoomID, userID id.UserID, target, reason string) error {
 	// Read current membership so the operation is idempotent and we don't fight
 	// transitions that already happened (e.g. user accepted an invite).
@@ -114,11 +136,10 @@ func applyMembership(ctx context.Context, c *Client, roomID id.RoomID, userID id
 	// transition that had already happened: a second invite to a member who had
 	// joined, or a kick of one who had left. The homeserver refuses those with an
 	// error about the transition, which hides the failed read behind it.
-	var current event.MemberEventContent
-	if _, err := getState(ctx, c, roomID, event.StateMember, string(userID), &current); err != nil && !forbiddenErr(err) {
+	cur, _, err := readMembership(ctx, c, roomID, userID)
+	if err != nil && !forbiddenErr(err) {
 		return fmt.Errorf("could not read the current membership of %s in %s: %w", userID, roomID, err)
 	}
-	cur := string(current.Membership)
 
 	if membershipSatisfiedBy(target, cur) {
 		return nil
@@ -180,8 +201,7 @@ func (r *roomMemberResource) Read(ctx context.Context, req resource.ReadRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	var member event.MemberEventContent
-	found, err := getState(ctx, r.client, id.RoomID(state.RoomID.ValueString()), event.StateMember, state.UserID.ValueString(), &member)
+	membership, found, err := readMembership(ctx, r.client, id.RoomID(state.RoomID.ValueString()), id.UserID(state.UserID.ValueString()))
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read m.room.member", err.Error())
 		return
@@ -190,7 +210,7 @@ func (r *roomMemberResource) Read(ctx context.Context, req resource.ReadRequest,
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	state.Membership = types.StringValue(string(member.Membership))
+	state.Membership = types.StringValue(membership)
 	// `reason` is a transition parameter (attached to the invite/kick/ban event), not
 	// part of the settled member state. Leave whatever the last TF apply recorded.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
