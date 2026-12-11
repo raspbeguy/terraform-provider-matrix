@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   Uploads a file to the homeserver's media repository and exposes its mxc:// URI, for use as the avatar_url of a room, a space or a profile.
   The file comes from a local path (source) or from an HTTP or HTTPS URL (source_url). Each upload gets a new mxc:// URI, so every resource that refers to content_uri follows it in the same apply.
-  A local file is read on every plan, and its SHA-256 is compared with that of the uploaded file. A change of content uploads the file again. If a plan cannot read the file, it warns and keeps the upload.
+  A local file is read on every plan, and its SHA-256 is compared with that of the uploaded file. A change of content uploads the file again. If a plan cannot read the file at the same path, it warns and keeps the upload. If it cannot read a new path, it uploads the file at apply, as for a new resource. A plan reads the file before other resources change it, so a file that another resource rewrites needs a replace_triggered_by on that resource, as the example shows.
   A URL is compared as text, and a plan does not download it: a new URL uploads the file again, and a new file at the same URL goes unnoticed. To follow such a file, add a replace_triggered_by that watches its ETag, as the example shows. After an import, state names no source, so a plan downloads the URL and compares it with the imported file, until an apply records the URL.
   An upload sends what the source holds during apply, so the file can come from another resource in the same configuration.
   Destroy semantics: removing the resource drops it from state and leaves the file on the homeserver. The Matrix client API has no way to delete uploaded media, so only a homeserver administrator can remove it.
@@ -17,7 +17,7 @@ Uploads a file to the homeserver's media repository and exposes its `mxc://` URI
 
 The file comes from a local path (`source`) or from an HTTP or HTTPS URL (`source_url`). Each upload gets a new `mxc://` URI, so every resource that refers to `content_uri` follows it in the same apply.
 
-A local file is read on every plan, and its SHA-256 is compared with that of the uploaded file. A change of content uploads the file again. If a plan cannot read the file, it warns and keeps the upload.
+A local file is read on every plan, and its SHA-256 is compared with that of the uploaded file. A change of content uploads the file again. If a plan cannot read the file at the same path, it warns and keeps the upload. If it cannot read a new path, it uploads the file at apply, as for a new resource. A plan reads the file before other resources change it, so a file that another resource rewrites needs a `replace_triggered_by` on that resource, as the example shows.
 
 A URL is compared as text, and a plan does not download it: a new URL uploads the file again, and a new file at the same URL goes unnoticed. To follow such a file, add a `replace_triggered_by` that watches its `ETag`, as the example shows. After an import, state names no source, so a plan downloads the URL and compares it with the imported file, until an apply records the URL.
 
@@ -37,6 +37,23 @@ resource "matrix_media" "logo" {
 resource "matrix_space" "team" {
   name       = "Platform Team"
   avatar_url = matrix_media.logo.content_uri
+}
+
+# A file that another resource writes, such as a rendered template. A plan
+# reads the file before that resource rewrites it, so replace the media when
+# that resource changes.
+resource "local_file" "badge" {
+  filename = "${path.module}/build/badge.svg"
+  content  = templatefile("${path.module}/badge.svg.tftpl", { team = "Platform" })
+}
+
+resource "matrix_media" "badge" {
+  source       = local_file.badge.filename
+  content_type = "image/svg+xml"
+
+  lifecycle {
+    replace_triggered_by = [local_file.badge]
+  }
 }
 
 # Or take the file from an HTTP or HTTPS URL. A plan compares the URL as text
@@ -82,7 +99,7 @@ resource "matrix_room" "announcements" {
 ### Optional
 
 - `content_type` (String) MIME type sent with the upload, such as `image/png`. If unset, it is detected from the content, which covers PNG, JPEG, GIF, WebP, BMP and ICO. Set it for other formats, such as SVG or AVIF. A change uploads the file again.
-- `source` (String) Path to a local file to upload. Exactly one of `source` and `source_url` is required. The provider reads it on every plan, and a change of content uploads the file again. The file can be created by another resource in the same apply. A new path with the same content uploads nothing.
+- `source` (String) Path to a local file to upload. Exactly one of `source` and `source_url` is required. The provider reads it on every plan, and a change of content uploads the file again. The file can be created by another resource in the same apply. If another resource rewrites the file at the same path, a plan reads the file before that resource writes it: add a `replace_triggered_by` on that resource, as the example shows. A new path with the same content uploads nothing.
 - `source_url` (String) HTTP or HTTPS URL of a file to download and upload. Exactly one of `source` and `source_url` is required. A new URL uploads the file again, even with the same content. Except after an import, a plan does not download the file, so a new file at the same URL goes unnoticed: see the resource description to follow one. Credentials written into the URL show in plan output and in state, like every other attribute.
 
 ### Read-Only

@@ -215,8 +215,12 @@ homeserver lists rooms in its public directory.
   an import, a plan downloads the URL to compare it with the imported file,
   until an apply records the URL.
 - An upload sends what the source holds during apply, so `source` can name a
-  file that another resource writes in the same apply. A plan that cannot read
-  the local file of an upload warns and keeps that upload.
+  file that another resource creates in the same apply. A plan reads the file
+  before other resources change it, so a file that another resource rewrites
+  needs a `replace_triggered_by` on that resource, as the `matrix_media` docs
+  show.
+- A plan that cannot read the file at the same path warns and keeps the upload.
+  A new path that a plan cannot read yet is uploaded at apply.
 - Destroying a `matrix_media` removes it from state only. The Matrix client API
   has no way to delete media, so the file stays on the homeserver.
 - A destroy that the homeserver refuses is an error, not a warning. `terraform

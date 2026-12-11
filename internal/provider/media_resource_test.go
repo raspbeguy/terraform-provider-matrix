@@ -392,6 +392,84 @@ func TestUploadMediaRefusesAnEmptyURI(t *testing.T) {
 	}
 }
 
+// TestDownloadUploaded covers a homeserver older than authenticated media. It
+// answers the new endpoint with 404 M_UNRECOGNIZED, and Read took that for a
+// missing file: an import then reported that a file it could see did not exist.
+func TestDownloadUploaded(t *testing.T) {
+	const (
+		v1     = "/_matrix/client/v1/media/download/example.com/abc"
+		legacy = "/_matrix/media/v3/download/example.com/abc"
+	)
+	file := testPNG(t, 90)
+	unrecognized := `{"errcode":"M_UNRECOGNIZED","error":"Unrecognized request"}`
+	notFound := `{"errcode":"M_NOT_FOUND","error":"Not found"}`
+	type answer struct {
+		status int
+		body   string
+	}
+	ok := answer{http.StatusOK, string(file)}
+	cases := []struct {
+		name         string
+		answers      map[string]answer // absent: the test fails on a request
+		wantData     bool
+		wantGone     bool
+		wantRequests []string
+	}{
+		{"authenticated media", map[string]answer{v1: ok}, true, false, []string{v1}},
+		{"an old homeserver", map[string]answer{v1: {404, unrecognized}, legacy: ok}, true, false, []string{v1, legacy}},
+		{"an unknown method", map[string]answer{v1: {405, unrecognized}, legacy: ok}, true, false, []string{v1, legacy}},
+		{"a proxy with no Matrix error", map[string]answer{v1: {404, "not found"}, legacy: ok}, true, false, []string{v1, legacy}},
+		{"a missing file", map[string]answer{v1: {404, notFound}}, false, true, []string{v1}},
+		{"a missing file on an old homeserver", map[string]answer{v1: {404, unrecognized}, legacy: {404, notFound}}, false, true,
+			[]string{v1, legacy}},
+		{"both endpoints unknown", map[string]answer{v1: {404, unrecognized}, legacy: {404, unrecognized}}, false, false,
+			[]string{v1, legacy}},
+		{"a server error", map[string]answer{v1: {500, `{"errcode":"M_UNKNOWN","error":"boom"}`}}, false, false, []string{v1}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var got []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = append(got, r.URL.Path)
+				a, known := c.answers[r.URL.Path]
+				if !known {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusTeapot)
+					return
+				}
+				if a.status == http.StatusOK {
+					w.Header().Set("Content-Type", "image/png")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				w.WriteHeader(a.status)
+				_, _ = w.Write([]byte(a.body))
+			}))
+			defer srv.Close()
+			mcli, err := mautrix.NewClient(srv.URL, "@bot:example.com", "token")
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			mcli.DefaultHTTPRetries = 0
+
+			data, ctype, err := downloadUploaded(context.Background(), mcli, id.ContentURI{Homeserver: "example.com", FileID: "abc"})
+			if c.wantData {
+				if err != nil || !bytes.Equal(data, file) || ctype != "image/png" {
+					t.Errorf("got %d bytes of %q, err %v; want the file", len(data), ctype, err)
+				}
+			} else if err == nil {
+				t.Error("want an error")
+			}
+			if gone := mediaGoneErr(err); gone != c.wantGone {
+				t.Errorf("mediaGoneErr = %v, want %v (err %v)", gone, c.wantGone, err)
+			}
+			if strings.Join(got, " ") != strings.Join(c.wantRequests, " ") {
+				t.Errorf("requests = %v, want %v", got, c.wantRequests)
+			}
+		})
+	}
+}
+
 // testAccMediaConfig declares the media under test and a room that uses it as
 // its avatar, so every step also proves the URI is usable where it is meant to
 // be.
@@ -699,13 +777,18 @@ resource "matrix_media" "test" {
 
 // TestAccMedia_SourceCreatedDuringApply covers a file that another resource
 // writes in the same apply. A plan that read the file failed on it, so a
-// configuration that generates its avatar could never apply.
+// configuration that generates its avatar could never apply. Then the same at a
+// new path: a plan that kept the old hash for a path it could not read planned
+// an update, and Terraform rejected the apply when its second plan found the
+// file with new content.
 func TestAccMedia_SourceCreatedDuringApply(t *testing.T) {
 	testAccSkipUnlessAcc(t)
 	const name = "matrix_media.test"
-	content := testPNG(t, 60)
-	file := filepath.Join(t.TempDir(), "generated.png")
-	config := fmt.Sprintf(`
+	content, next := testPNG(t, 60), testPNG(t, 61)
+	dir := t.TempDir()
+	file, nextFile := filepath.Join(dir, "generated.png"), filepath.Join(dir, "generated-2.png")
+	config := func(file string) string {
+		return fmt.Sprintf(`
 terraform {
   required_providers {
     matrix = { source = "raspbeguy/matrix" }
@@ -718,13 +801,15 @@ resource "matrix_media" "test" {
   source = %q
 }
 `, file)
+	}
+	var uri string
 
 	tftest.Test(t, tftest.TestCase{
 		PreCheck:                 func() { testAccPreCheck(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []tftest.TestStep{
 			{
-				Config: config,
+				Config: config(file),
 				ConfigPlanChecks: tftest.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{
 						plancheck.ExpectResourceAction(name, plancheck.ResourceActionCreate),
@@ -734,12 +819,98 @@ resource "matrix_media" "test" {
 					},
 				},
 				Check: tftest.ComposeAggregateTestCheckFunc(
+					testAccCaptureMediaURI(name, &uri),
 					tftest.TestCheckResourceAttr(name, "content_sha256", sha256Hex(content)),
 					testAccCheckMediaContent(t, name, content),
 				),
 			},
 			{
-				Config:   config,
+				Config:   config(file),
+				PlanOnly: true,
+			},
+			{
+				Config: config(nextFile),
+				ConfigPlanChecks: tftest.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(name, plancheck.ResourceActionReplace),
+						testAccBeforeApply(func() { testAccWriteFile(t, nextFile, next) }),
+					},
+				},
+				Check: tftest.ComposeAggregateTestCheckFunc(
+					testAccCheckMediaURI(name, &uri, false),
+					tftest.TestCheckResourceAttr(name, "content_sha256", sha256Hex(next)),
+					testAccCheckMediaContent(t, name, next),
+				),
+			},
+			{
+				Config:   config(nextFile),
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccMedia_RewrittenSourceWithTrigger covers the pattern that the docs give
+// for a file that another resource rewrites at the same path. A plan reads the
+// file before that resource writes it, so on its own it plans nothing and the
+// apply leaves the old file in use. A replace_triggered_by on that resource
+// uploads what the file holds at apply. terraform_data stands in for the
+// resource, such as local_file, and the hook writes the file in its place.
+func TestAccMedia_RewrittenSourceWithTrigger(t *testing.T) {
+	testAccSkipUnlessAcc(t)
+	const name = "matrix_media.test"
+	before, after := testPNG(t, 64), testPNG(t, 65)
+	file := filepath.Join(t.TempDir(), "badge.png")
+	testAccWriteFile(t, file, before)
+	config := func(version string) string {
+		return fmt.Sprintf(`
+terraform {
+  required_providers {
+    matrix = { source = "raspbeguy/matrix" }
+  }
+}
+
+provider "matrix" {}
+
+resource "terraform_data" "generator" {
+  input = %q
+}
+
+resource "matrix_media" "test" {
+  source = %q
+
+  lifecycle {
+    replace_triggered_by = [terraform_data.generator]
+  }
+}
+`, version, file)
+	}
+	var uri string
+
+	tftest.Test(t, tftest.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tftest.TestStep{
+			{
+				Config: config("v1"),
+				Check:  testAccCaptureMediaURI(name, &uri),
+			},
+			{
+				Config: config("v2"),
+				ConfigPlanChecks: tftest.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(name, plancheck.ResourceActionReplace),
+						testAccBeforeApply(func() { testAccWriteFile(t, file, after) }),
+					},
+				},
+				Check: tftest.ComposeAggregateTestCheckFunc(
+					testAccCheckMediaURI(name, &uri, false),
+					tftest.TestCheckResourceAttr(name, "content_sha256", sha256Hex(after)),
+					testAccCheckMediaContent(t, name, after),
+				),
+			},
+			{
+				Config:   config("v2"),
 				PlanOnly: true,
 			},
 		},

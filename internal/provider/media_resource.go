@@ -68,7 +68,10 @@ func (r *mediaResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 			"The file comes from a local path (`source`) or from an HTTP or HTTPS URL (`source_url`). " +
 			"Each upload gets a new `mxc://` URI, so every resource that refers to `content_uri` follows it in the same apply.\n\n" +
 			"A local file is read on every plan, and its SHA-256 is compared with that of the uploaded file. " +
-			"A change of content uploads the file again. If a plan cannot read the file, it warns and keeps the upload.\n\n" +
+			"A change of content uploads the file again. If a plan cannot read the file at the same path, it warns and keeps the upload. " +
+			"If it cannot read a new path, it uploads the file at apply, as for a new resource. " +
+			"A plan reads the file before other resources change it, so a file that another resource rewrites " +
+			"needs a `replace_triggered_by` on that resource, as the example shows.\n\n" +
 			"A URL is compared as text, and a plan does not download it: a new URL uploads the file again, " +
 			"and a new file at the same URL goes unnoticed. To follow such a file, add a `replace_triggered_by` " +
 			"that watches its `ETag`, as the example shows. After an import, state names no source, " +
@@ -87,6 +90,8 @@ func (r *mediaResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				Description: "Path to a local file to upload. Exactly one of `source` and `source_url` is required. " +
 					"The provider reads it on every plan, and a change of content uploads the file again. " +
 					"The file can be created by another resource in the same apply. " +
+					"If another resource rewrites the file at the same path, a plan reads the file before that resource writes it: " +
+					"add a `replace_triggered_by` on that resource, as the example shows. " +
 					"A new path with the same content uploads nothing.",
 			},
 			"source_url": schema.StringAttribute{
@@ -406,8 +411,21 @@ func (r *mediaResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanR
 	case err == nil:
 		resp.RequiresReplace = append(resp.RequiresReplace,
 			planMediaChange(&plan, config.ContentType, &prior, sha256Hex(data), data)...)
+	case known(plan.Source) && !plan.Source.Equal(prior.Source):
+		// A new path that cannot be read yet, most likely because another
+		// resource writes the file during this apply. Upload at apply, as for
+		// a create. Keeping the old hash planned an update, and Terraform
+		// rejected the apply when its second plan found the file with new
+		// content and turned the update into a replacement. A planned
+		// replacement is consistent: Terraform plans its create half again
+		// with no prior state, so the hash stays unknown.
+		plan.ContentSHA256 = types.StringUnknown()
+		if config.ContentType.IsNull() {
+			plan.ContentType = types.StringUnknown()
+		}
+		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("source"))
 	case known(plan.Source) && known(prior.ContentSHA256):
-		// The file is uploaded and still usable. A file that is missing on
+		// The same path, and the file is uploaded and still usable. A file that is missing on
 		// this machine, or not written yet, must not fail every plan of the
 		// configuration, so keep the upload, say why nothing was compared,
 		// and let the next plan that can read it try.
@@ -505,28 +523,71 @@ func (r *mediaResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		resp.Diagnostics.AddError("Invalid content_uri in state", err.Error())
 		return
 	}
-	dl, err := r.client.MX.Download(ctx, uri)
+	data, contentType, err := downloadUploaded(ctx, r.client.MX, uri)
 	if err != nil {
-		if notFoundErr(err) {
+		if mediaGoneErr(err) {
 			resp.State.RemoveResource(ctx)
 			return
 		}
 		resp.Diagnostics.AddError("Failed to download "+uri.String(), err.Error())
 		return
 	}
-	defer func() { _ = dl.Body.Close() }()
-	data, err := readCapped(dl.Body, uri.String(), maxMediaBytes)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to download "+uri.String(), err.Error())
-		return
-	}
 	state.ContentSHA256 = types.StringValue(sha256Hex(data))
-	contentType := dl.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = sniffContentType(data)
 	}
 	state.ContentType = types.StringValue(contentType)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// downloadUploaded fetches a file from the homeserver's media repository, and
+// returns it with the Content-Type that the homeserver sent.
+//
+// It asks the authenticated endpoint first, which Matrix 1.11 added. A
+// homeserver older than that, such as Synapse before 1.111, does not know the
+// endpoint and answers 404 M_UNRECOGNIZED. The file is then still served by
+// the legacy endpoint, so ask that one.
+func downloadUploaded(ctx context.Context, cli *mautrix.Client, uri id.ContentURI) ([]byte, string, error) {
+	res, err := cli.Download(ctx, uri)
+	if mediaEndpointMissing(err) {
+		_, res, err = cli.MakeFullRequestWithResp(ctx, mautrix.FullRequest{
+			Method:           http.MethodGet,
+			URL:              cli.BuildURL(mautrix.MediaURLPath{"v3", "download", uri.Homeserver, uri.FileID}),
+			DontReadResponse: true,
+		})
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = res.Body.Close() }()
+	data, err := readCapped(res.Body, uri.String(), maxMediaBytes)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, res.Header.Get("Content-Type"), nil
+}
+
+// mediaEndpointMissing reports an error that says the homeserver does not
+// serve the endpoint, rather than that the file is missing. A missing file is
+// 404 M_NOT_FOUND. Matrix answers an unknown endpoint with 404 or 405 and
+// M_UNRECOGNIZED, and a proxy in front of an old homeserver can answer 404 with
+// no Matrix error at all.
+func mediaEndpointMissing(err error) bool {
+	var httpErr mautrix.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Response == nil || mediaGoneErr(err) {
+		return false
+	}
+	code := httpErr.Response.StatusCode
+	return code == http.StatusNotFound || code == http.StatusMethodNotAllowed
+}
+
+// mediaGoneErr reports a file that the homeserver does not have. Only
+// M_NOT_FOUND says so. notFoundErr also takes a bare 404, which here can mean an
+// endpoint that the homeserver does not serve, and Read would then drop a file
+// that still exists.
+func mediaGoneErr(err error) bool {
+	var httpErr mautrix.HTTPError
+	return errors.As(err, &httpErr) && httpErr.RespError != nil && httpErr.RespError.ErrCode == "M_NOT_FOUND"
 }
 
 // Update only records where the same content now comes from. Every attribute

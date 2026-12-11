@@ -9,6 +9,23 @@ resource "matrix_space" "team" {
   avatar_url = matrix_media.logo.content_uri
 }
 
+# A file that another resource writes, such as a rendered template. A plan
+# reads the file before that resource rewrites it, so replace the media when
+# that resource changes.
+resource "local_file" "badge" {
+  filename = "${path.module}/build/badge.svg"
+  content  = templatefile("${path.module}/badge.svg.tftpl", { team = "Platform" })
+}
+
+resource "matrix_media" "badge" {
+  source       = local_file.badge.filename
+  content_type = "image/svg+xml"
+
+  lifecycle {
+    replace_triggered_by = [local_file.badge]
+  }
+}
+
 # Or take the file from an HTTP or HTTPS URL. A plan compares the URL as text
 # and downloads nothing, so only a new URL uploads the file again.
 resource "matrix_media" "bot_avatar" {
