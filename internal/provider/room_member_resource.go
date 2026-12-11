@@ -104,8 +104,20 @@ func membershipSatisfiedBy(wanted, current string) bool {
 func applyMembership(ctx context.Context, c *Client, roomID id.RoomID, userID id.UserID, target, reason string) error {
 	// Read current membership so the operation is idempotent and we don't fight
 	// transitions that already happened (e.g. user accepted an invite).
+	//
+	// Two failures leave the membership unknown and are still safe to act on.
+	// getState turns a 404 into found=false. A 403 is a homeserver refusing the
+	// read to an account that is not in the room, which is exactly the account
+	// that joins or knocks for itself, so the transition is the only way forward.
+	//
+	// Anything else used to be ignored too, and an empty membership then sent a
+	// transition that had already happened: a second invite to a member who had
+	// joined, or a kick of one who had left. The homeserver refuses those with an
+	// error about the transition, which hides the failed read behind it.
 	var current event.MemberEventContent
-	_, _ = getState(ctx, c, roomID, event.StateMember, string(userID), &current)
+	if _, err := getState(ctx, c, roomID, event.StateMember, string(userID), &current); err != nil && !forbiddenErr(err) {
+		return fmt.Errorf("could not read the current membership of %s in %s: %w", userID, roomID, err)
+	}
 	cur := string(current.Membership)
 
 	if membershipSatisfiedBy(target, cur) {
@@ -208,7 +220,8 @@ func (r *roomMemberResource) Delete(ctx context.Context, req resource.DeleteRequ
 	}
 	// applyMembership already returns nil when the membership is leave or ban, so
 	// an error here means the homeserver refused a change that still has to
-	// happen. Kicking anyone but the caller needs the kick level, 50 by default.
+	// happen, or that the current membership could not be read. Kicking anyone
+	// but the caller needs the kick level, 50 by default.
 	err := applyMembership(ctx, r.client, id.RoomID(state.RoomID.ValueString()), id.UserID(state.UserID.ValueString()), "leave", "")
 	failedDestroy(&resp.Diagnostics, "Membership cleanup on destroy failed", err)
 }
