@@ -205,13 +205,18 @@ homeserver lists rooms in its public directory.
 - A media upload is the other one. Each upload stores a new copy, so a timeout
   or a gateway error is not repeated. Applying again is safe: at worst it leaves
   an unused copy on the homeserver.
-- `matrix_media` reads `source`, or downloads `source_url`, on every plan, and
-  compares the content with what it uploaded. New content means a new upload
-  with a new `mxc://` URI, and every `avatar_url` that refers to `content_uri`
-  follows it. A new path or URL with the same content uploads nothing. Destroy
-  removes the resource from state only: the Matrix client API has no way to
-  delete media, so the file stays on the homeserver. If the content changes
-  between plan and apply, the apply fails, and a new plan fixes it.
+- `matrix_media` reads `source`, or downloads `source_url`, on every plan once
+  the file is uploaded, and compares the content with what it uploaded. New
+  content means a new upload with a new `mxc://` URI, and every `avatar_url`
+  that refers to `content_uri` follows it. A new path or URL with the same
+  content uploads nothing. A URL that serves different bytes on each request
+  therefore uploads again on every apply.
+- An upload sends what the source holds during apply, so `source` can name a
+  file that another resource writes in the same apply. A plan that cannot read
+  the source of a file already uploaded warns and keeps that upload, so one
+  unreachable URL does not fail every plan.
+- Destroying a `matrix_media` removes it from state only. The Matrix client API
+  has no way to delete media, so the file stays on the homeserver.
 - A destroy that the homeserver refuses is an error, not a warning. `terraform
   destroy` used to report success over work it never did, so a teardown could
   exit 0 with people still in rooms. The usual cause is power: kicking anyone

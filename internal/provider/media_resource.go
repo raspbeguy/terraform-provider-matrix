@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -64,10 +66,12 @@ func (r *mediaResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 		Description: "Uploads a file to the homeserver's media repository and exposes its `mxc://` URI, " +
 			"for use as the `avatar_url` of a room, a space or a profile.\n\n" +
 			"The file comes from a local path (`source`) or from an HTTP or HTTPS URL (`source_url`). " +
-			"The provider reads it on every plan and compares its SHA-256 with the uploaded one. " +
+			"Once the file is uploaded, the provider reads the source on every plan and compares its SHA-256 with the uploaded one. " +
 			"A change of content uploads the file again, and the new upload gets a new `mxc://` URI, " +
 			"so every resource that refers to `content_uri` follows it in the same apply. " +
-			"If the content changes between plan and apply, the apply fails: run plan again.\n\n" +
+			"A URL that serves different bytes on each request therefore uploads again on every apply.\n\n" +
+			"An upload sends what the source holds during apply, so the file can come from another resource in the same configuration. " +
+			"If a plan cannot read the source of a file already uploaded, it warns and keeps that upload.\n\n" +
 			"Destroy semantics: removing the resource drops it from state and leaves the file on the homeserver. " +
 			"The Matrix client API has no way to delete uploaded media, so only a homeserver administrator can remove it.",
 		Attributes: map[string]schema.Attribute{
@@ -79,13 +83,15 @@ func (r *mediaResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 			"source": schema.StringAttribute{
 				Optional: true,
 				Description: "Path to a local file to upload. Exactly one of `source` and `source_url` is required. " +
+					"The file can be created by another resource in the same apply. " +
 					"A new path with the same content uploads nothing.",
 			},
 			"source_url": schema.StringAttribute{
 				Optional: true,
 				Description: "HTTP or HTTPS URL of a file to download and upload. Exactly one of `source` and `source_url` is required. " +
-					"The provider downloads it on every plan, so a change on the remote server uploads the file again. " +
-					"A new URL with the same content uploads nothing.",
+					"Once the file is uploaded, the provider downloads it on every plan, so a change on the remote server uploads the file again. " +
+					"A new URL with the same content uploads nothing. " +
+					"Credentials written into the URL show in plan output and in state, like every other attribute.",
 			},
 			"content_type": schema.StringAttribute{
 				Optional: true,
@@ -232,47 +238,68 @@ func sniffContentType(data []byte) string {
 	return http.DetectContentType(data)
 }
 
-// planMediaContent sets the planned hash and content type from the content
-// read now, and returns the attributes whose change needs a new upload. Pure
+// planMediaChange sets the planned hash and content type of a file already
+// uploaded, and returns the attributes whose change needs a new upload. Pure
 // function, for unit tests.
 //
+// hash is that of the content read now. When the read failed it is the prior
+// hash, and data is nil.
+//
 // Content on the homeserver never changes: an upload gets a new URI. So a new
-// hash or a new content type replaces the resource, and nothing else does.
+// hash or a new media type replaces the resource, and nothing else does.
 //
 // An unset content_type keeps the type already uploaded while the content is
 // the same. Without that, an imported file, whose type the homeserver reports,
 // is uploaded again whenever detection names the type differently.
-func planMediaContent(plan *mediaModel, configuredType types.String, prior *mediaModel, data []byte) []path.Path {
-	hash := sha256Hex(data)
+func planMediaChange(plan *mediaModel, configuredType types.String, prior *mediaModel, hash string, data []byte) []path.Path {
 	plan.ContentSHA256 = types.StringValue(hash)
 
 	switch {
 	case !configuredType.IsNull():
 		plan.ContentType = configuredType
-	case prior != nil && prior.ContentSHA256.ValueString() == hash && known(prior.ContentType):
+	case hash == prior.ContentSHA256.ValueString() && known(prior.ContentType):
 		plan.ContentType = prior.ContentType
-	default:
+	case data != nil:
 		plan.ContentType = types.StringValue(sniffContentType(data))
+	default:
+		plan.ContentType = prior.ContentType
 	}
 
-	if prior == nil {
-		return nil
-	}
 	var replace []path.Path
-	if !plan.ContentSHA256.Equal(prior.ContentSHA256) {
+	if hash != prior.ContentSHA256.ValueString() {
 		replace = append(replace, path.Root("content_sha256"))
 	}
-	if !plan.ContentType.Equal(prior.ContentType) {
+	if !sameMediaType(plan.ContentType, prior.ContentType) {
 		replace = append(replace, path.Root("content_type"))
 	}
 	return replace
 }
 
+// sameMediaType compares two MIME types without their parameters.
+//
+// Synapse adds "; charset=UTF-8" to the type of every text format it serves,
+// image/svg+xml included. So the type an import reads back carries a parameter
+// that the upload never had, and comparing whole strings uploaded the file
+// again on the first plan after the import.
+func sameMediaType(a, b types.String) bool {
+	if !known(a) || !known(b) {
+		return a.Equal(b)
+	}
+	return baseMediaType(a.ValueString()) == baseMediaType(b.ValueString())
+}
+
+func baseMediaType(s string) string {
+	if mediaType, _, err := mime.ParseMediaType(s); err == nil {
+		return mediaType
+	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
 func known(v types.String) bool { return !v.IsNull() && !v.IsUnknown() }
 
-// ModifyPlan reads the source, so that a plan shows a change of content as a
-// replacement. It runs on every plan, which is what detects a file edited in
-// place or a URL that serves something new.
+// ModifyPlan reads the source of a file already uploaded, so that a plan
+// shows a change of content as a replacement. It runs on every plan, which is
+// what detects a file edited in place or a URL that serves something new.
 func (r *mediaResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return // destroy plan
@@ -283,13 +310,25 @@ func (r *mediaResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanR
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	var prior *mediaModel
-	if !req.State.Raw.IsNull() {
-		prior = &mediaModel{}
-		resp.Diagnostics.Append(req.State.Get(ctx, prior)...)
-		if resp.Diagnostics.HasError() {
-			return
+
+	if req.State.Raw.IsNull() {
+		// A create, or the create half of a replacement. The source is read at
+		// apply instead, for two reasons. Terraform plans again during apply
+		// and rejects a known value that changed since, with an error that
+		// blames the provider, so content read now and edited before the
+		// upload failed the apply. And the file can come from another resource
+		// in the same apply, so it need not exist yet.
+		plan.ContentSHA256 = types.StringUnknown()
+		if config.ContentType.IsNull() {
+			plan.ContentType = types.StringUnknown()
 		}
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+		return
+	}
+	var prior mediaModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	if plan.Source.IsUnknown() || plan.SourceURL.IsUnknown() {
@@ -301,19 +340,30 @@ func (r *mediaResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanR
 		if config.ContentType.IsNull() {
 			plan.ContentType = types.StringUnknown()
 		}
-		if prior != nil {
-			resp.RequiresReplace = append(resp.RequiresReplace, path.Root("content_sha256"))
-		}
+		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("content_sha256"))
 		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 		return
 	}
 
 	data, err := readMediaSource(ctx, r.httpClient(), plan.Source, plan.SourceURL)
-	if err != nil {
+	switch {
+	case err == nil:
+		resp.RequiresReplace = append(resp.RequiresReplace,
+			planMediaChange(&plan, config.ContentType, &prior, sha256Hex(data), data)...)
+	case known(prior.ContentSHA256):
+		// The file is uploaded and still usable. One unreachable URL must not
+		// fail every plan of the configuration, so keep the upload, say why
+		// nothing was compared, and let the next plan that can read it try.
+		resp.Diagnostics.AddWarning("Could not read the media source",
+			err.Error()+"\n\nThe file already uploaded as "+prior.ContentURI.ValueString()+
+				" stays in use, and this plan cannot tell whether the source changed. "+
+				"The next plan that can read the source compares it again.")
+		resp.RequiresReplace = append(resp.RequiresReplace,
+			planMediaChange(&plan, config.ContentType, &prior, prior.ContentSHA256.ValueString(), nil)...)
+	default:
 		resp.Diagnostics.AddError("Failed to read the media source", err.Error())
 		return
 	}
-	resp.RequiresReplace = append(resp.RequiresReplace, planMediaContent(&plan, config.ContentType, prior, data)...)
 	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
 
@@ -347,16 +397,9 @@ func (r *mediaResource) Create(ctx context.Context, req resource.CreateRequest, 
 		resp.Diagnostics.AddError("Failed to read the media source", err.Error())
 		return
 	}
-	// The plan promised a hash. Uploading other content would break that
-	// promise, and Terraform rejects an applied value that differs from it.
-	hash := sha256Hex(data)
-	if known(plan.ContentSHA256) && plan.ContentSHA256.ValueString() != hash {
-		resp.Diagnostics.AddError("The media source changed after the plan",
-			"The content read now has SHA-256 "+hash+", and the plan was made for "+
-				plan.ContentSHA256.ValueString()+". Run plan again, so that it describes the content to upload.")
-		return
-	}
-	plan.ContentSHA256 = types.StringValue(hash)
+	// ModifyPlan leaves the hash unknown for a create, so this records what
+	// is uploaded now, whatever the source held during the plan.
+	plan.ContentSHA256 = types.StringValue(sha256Hex(data))
 	if !known(plan.ContentType) {
 		plan.ContentType = types.StringValue(sniffContentType(data))
 	}

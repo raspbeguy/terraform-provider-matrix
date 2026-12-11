@@ -4,7 +4,8 @@ page_title: "matrix_media Resource - Matrix"
 subcategory: ""
 description: |-
   Uploads a file to the homeserver's media repository and exposes its mxc:// URI, for use as the avatar_url of a room, a space or a profile.
-  The file comes from a local path (source) or from an HTTP or HTTPS URL (source_url). The provider reads it on every plan and compares its SHA-256 with the uploaded one. A change of content uploads the file again, and the new upload gets a new mxc:// URI, so every resource that refers to content_uri follows it in the same apply. If the content changes between plan and apply, the apply fails: run plan again.
+  The file comes from a local path (source) or from an HTTP or HTTPS URL (source_url). Once the file is uploaded, the provider reads the source on every plan and compares its SHA-256 with the uploaded one. A change of content uploads the file again, and the new upload gets a new mxc:// URI, so every resource that refers to content_uri follows it in the same apply. A URL that serves different bytes on each request therefore uploads again on every apply.
+  An upload sends what the source holds during apply, so the file can come from another resource in the same configuration. If a plan cannot read the source of a file already uploaded, it warns and keeps that upload.
   Destroy semantics: removing the resource drops it from state and leaves the file on the homeserver. The Matrix client API has no way to delete uploaded media, so only a homeserver administrator can remove it.
 ---
 
@@ -12,7 +13,9 @@ description: |-
 
 Uploads a file to the homeserver's media repository and exposes its `mxc://` URI, for use as the `avatar_url` of a room, a space or a profile.
 
-The file comes from a local path (`source`) or from an HTTP or HTTPS URL (`source_url`). The provider reads it on every plan and compares its SHA-256 with the uploaded one. A change of content uploads the file again, and the new upload gets a new `mxc://` URI, so every resource that refers to `content_uri` follows it in the same apply. If the content changes between plan and apply, the apply fails: run plan again.
+The file comes from a local path (`source`) or from an HTTP or HTTPS URL (`source_url`). Once the file is uploaded, the provider reads the source on every plan and compares its SHA-256 with the uploaded one. A change of content uploads the file again, and the new upload gets a new `mxc://` URI, so every resource that refers to `content_uri` follows it in the same apply. A URL that serves different bytes on each request therefore uploads again on every apply.
+
+An upload sends what the source holds during apply, so the file can come from another resource in the same configuration. If a plan cannot read the source of a file already uploaded, it warns and keeps that upload.
 
 Destroy semantics: removing the resource drops it from state and leaves the file on the homeserver. The Matrix client API has no way to delete uploaded media, so only a homeserver administrator can remove it.
 
@@ -47,8 +50,8 @@ resource "matrix_user_profile" "bot" {
 ### Optional
 
 - `content_type` (String) MIME type sent with the upload, such as `image/png`. If unset, it is detected from the content, which covers PNG, JPEG, GIF, WebP, BMP and ICO. Set it for other formats, such as SVG or AVIF. A change uploads the file again.
-- `source` (String) Path to a local file to upload. Exactly one of `source` and `source_url` is required. A new path with the same content uploads nothing.
-- `source_url` (String) HTTP or HTTPS URL of a file to download and upload. Exactly one of `source` and `source_url` is required. The provider downloads it on every plan, so a change on the remote server uploads the file again. A new URL with the same content uploads nothing.
+- `source` (String) Path to a local file to upload. Exactly one of `source` and `source_url` is required. The file can be created by another resource in the same apply. A new path with the same content uploads nothing.
+- `source_url` (String) HTTP or HTTPS URL of a file to download and upload. Exactly one of `source` and `source_url` is required. Once the file is uploaded, the provider downloads it on every plan, so a change on the remote server uploads the file again. A new URL with the same content uploads nothing. Credentials written into the URL show in plan output and in state, like every other attribute.
 
 ### Read-Only
 

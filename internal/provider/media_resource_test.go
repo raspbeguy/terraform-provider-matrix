@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,7 +167,7 @@ func TestSniffContentType(t *testing.T) {
 	}
 }
 
-func TestPlanMediaContent(t *testing.T) {
+func TestPlanMediaChange(t *testing.T) {
 	data := testPNG(t, 40)
 	hash := sha256Hex(data)
 	other := sha256Hex(testPNG(t, 41))
@@ -179,26 +180,37 @@ func TestPlanMediaContent(t *testing.T) {
 		name        string
 		configured  types.String
 		prior       *mediaModel
+		hash        string
+		data        []byte // nil when the read failed
 		wantType    string
 		wantReplace []string
 	}{
-		{"create detects the type", null, nil, "image/png", nil},
-		{"create uses the configured type", val("image/x-custom"), nil, "image/x-custom", nil},
-		{"same content plans nothing", null, prior(hash, "image/png"), "image/png", nil},
+		{"same content plans nothing", null, prior(hash, "image/png"), hash, data, "image/png", nil},
 		// After an import the homeserver named the type. Detection must not
 		// overrule it while the content is the same.
-		{"same content keeps the uploaded type", null, prior(hash, "image/vnd.custom"), "image/vnd.custom", nil},
-		{"new content replaces", null, prior(other, "image/png"), "image/png", []string{"content_sha256"}},
-		{"new type replaces", val("image/webp"), prior(hash, "image/png"), "image/webp", []string{"content_type"}},
-		{"new content redetects the type", null, prior(other, "image/vnd.custom"), "image/png",
+		{"same content keeps the uploaded type", null, prior(hash, "image/vnd.custom"), hash, data, "image/vnd.custom", nil},
+		{"new content replaces", null, prior(other, "image/png"), hash, data, "image/png", []string{"content_sha256"}},
+		{"new type replaces", val("image/webp"), prior(hash, "image/png"), hash, data, "image/webp", []string{"content_type"}},
+		{"new content redetects the type", null, prior(other, "image/vnd.custom"), hash, data, "image/png",
 			[]string{"content_sha256", "content_type"}},
+		// Synapse serves an imported SVG as "image/svg+xml; charset=UTF-8".
+		// The declared type is the same media type, so the plan records it
+		// in place and uploads nothing.
+		{"a charset alone does not replace", val("image/svg+xml"), prior(hash, "image/svg+xml; charset=UTF-8"), hash, data,
+			"image/svg+xml", nil},
+		{"case alone does not replace", val("Image/PNG"), prior(hash, "image/png"), hash, data, "Image/PNG", nil},
+		// A failed read keeps the upload: the prior hash stands in, and there
+		// is no content to detect a type from.
+		{"failed read keeps the upload", null, prior(hash, "image/png"), hash, nil, "image/png", nil},
+		{"failed read still honours a new type", val("image/webp"), prior(hash, "image/png"), hash, nil, "image/webp",
+			[]string{"content_type"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			plan := &mediaModel{}
-			replace := planMediaContent(plan, c.configured, c.prior, data)
-			if plan.ContentSHA256.ValueString() != hash {
-				t.Errorf("content_sha256 = %q, want %q", plan.ContentSHA256.ValueString(), hash)
+			replace := planMediaChange(plan, c.configured, c.prior, c.hash, c.data)
+			if plan.ContentSHA256.ValueString() != c.hash {
+				t.Errorf("content_sha256 = %q, want %q", plan.ContentSHA256.ValueString(), c.hash)
 			}
 			if plan.ContentType.ValueString() != c.wantType {
 				t.Errorf("content_type = %q, want %q", plan.ContentType.ValueString(), c.wantType)
@@ -216,6 +228,28 @@ func TestPlanMediaContent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSameMediaType(t *testing.T) {
+	val, unknown, null := types.StringValue, types.StringUnknown(), types.StringNull()
+	cases := []struct {
+		a, b types.String
+		want bool
+	}{
+		{val("image/png"), val("image/png"), true},
+		{val("image/svg+xml"), val("image/svg+xml; charset=UTF-8"), true},
+		{val("text/plain; charset=utf-8"), val("TEXT/PLAIN"), true},
+		{val("image/png"), val("image/jpeg"), false},
+		{val("not a type"), val("not a type"), true},
+		// A type that is not known yet cannot be shown to match.
+		{unknown, val("image/png"), false},
+		{null, val("image/png"), false},
+	}
+	for _, c := range cases {
+		if got := sameMediaType(c.a, c.b); got != c.want {
+			t.Errorf("sameMediaType(%v, %v) = %v, want %v", c.a, c.b, got, c.want)
+		}
 	}
 }
 
@@ -396,25 +430,44 @@ func testAccCheckMediaContent(t *testing.T, resourceName string, want []byte) tf
 	}
 }
 
+// testAccBeforeApply runs fn between a step's plan and its apply. It is a plan
+// check only because that is the one hook the harness offers there.
+type testAccBeforeApply func()
+
+func (f testAccBeforeApply) CheckPlan(context.Context, plancheck.CheckPlanRequest, *plancheck.CheckPlanResponse) {
+	f()
+}
+
+func testAccWriteFile(t *testing.T, name string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(name, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestAccMedia_Lifecycle covers what a plan must decide on its own: nothing
-// when the content is the same, a new upload when it changed, and an in-place
-// update when only the source moved. Then an import by URI must adopt the file
-// without uploading it again.
+// when the content is the same, a new upload when it changed, an in-place
+// update when only the source moved, and a warning rather than an error when
+// the source cannot be read. Then an import by URI must adopt the file without
+// uploading it again.
 //
 // Each run leaves two files and one room on the homeserver. A user token can
 // delete neither.
 func TestAccMedia_Lifecycle(t *testing.T) {
 	testAccSkipUnlessAcc(t)
 	const name = "matrix_media.test"
-	first, second := testPNG(t, 100), testPNG(t, 200)
+	first, second, third := testPNG(t, 100), testPNG(t, 150), testPNG(t, 200)
 
 	file := filepath.Join(t.TempDir(), "avatar.png")
-	if err := os.WriteFile(file, first, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testAccWriteFile(t, file, first)
 	// The provider runs in this process, so it can reach a local server.
+	var down atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(second)
+		if down.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(third)
 	}))
 	defer srv.Close()
 
@@ -443,25 +496,29 @@ func TestAccMedia_Lifecycle(t *testing.T) {
 				PlanOnly: true,
 			},
 			{
-				// Same path, new content.
-				PreConfig: func() {
-					if err := os.WriteFile(file, second, 0o600); err != nil {
-						t.Fatal(err)
-					}
-				},
-				Config: fromFile,
+				// Same path, new content, and newer content still written
+				// between the plan and the apply. Terraform plans again during
+				// apply and rejects a known value that changed, so the upload
+				// must send what the file holds then, with no error.
+				PreConfig: func() { testAccWriteFile(t, file, second) },
+				Config:    fromFile,
 				ConfigPlanChecks: tftest.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{
 						plancheck.ExpectResourceAction(name, plancheck.ResourceActionReplace),
+						testAccBeforeApply(func() { testAccWriteFile(t, file, third) }),
 					},
 				},
 				Check: tftest.ComposeAggregateTestCheckFunc(
 					testAccCheckMediaURI(name, &uri, false),
 					testAccCaptureMediaURI(name, &uri),
-					tftest.TestCheckResourceAttr(name, "content_sha256", sha256Hex(second)),
+					tftest.TestCheckResourceAttr(name, "content_sha256", sha256Hex(third)),
 					tftest.TestCheckResourceAttrPair("matrix_room.test", "avatar_url", name, "content_uri"),
-					testAccCheckMediaContent(t, name, second),
+					testAccCheckMediaContent(t, name, third),
 				),
+			},
+			{
+				Config:   fromFile,
+				PlanOnly: true,
 			},
 			{
 				// New source, same content.
@@ -478,10 +535,137 @@ func TestAccMedia_Lifecycle(t *testing.T) {
 				PlanOnly: true,
 			},
 			{
+				// The server is down. The upload in state is still good, so
+				// the plan warns and stays empty instead of failing.
+				PreConfig: func() { down.Store(true) },
+				Config:    fromURL,
+				PlanOnly:  true,
+			},
+			{
+				PreConfig:               func() { down.Store(false) },
 				ResourceName:            name,
 				ImportState:             true,
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"source", "source_url"},
+			},
+		},
+	})
+}
+
+// TestAccMedia_SourceCreatedDuringApply covers a file that another resource
+// writes in the same apply. A plan that read the file failed on it, so a
+// configuration that generates its avatar could never apply.
+func TestAccMedia_SourceCreatedDuringApply(t *testing.T) {
+	testAccSkipUnlessAcc(t)
+	const name = "matrix_media.test"
+	content := testPNG(t, 60)
+	file := filepath.Join(t.TempDir(), "generated.png")
+	config := fmt.Sprintf(`
+terraform {
+  required_providers {
+    matrix = { source = "raspbeguy/matrix" }
+  }
+}
+
+provider "matrix" {}
+
+resource "matrix_media" "test" {
+  source = %q
+}
+`, file)
+
+	tftest.Test(t, tftest.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tftest.TestStep{
+			{
+				Config: config,
+				ConfigPlanChecks: tftest.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(name, plancheck.ResourceActionCreate),
+						// The file appears only now, as it would from a
+						// local_file applied first.
+						testAccBeforeApply(func() { testAccWriteFile(t, file, content) }),
+					},
+				},
+				Check: tftest.ComposeAggregateTestCheckFunc(
+					tftest.TestCheckResourceAttr(name, "content_sha256", sha256Hex(content)),
+					testAccCheckMediaContent(t, name, content),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccMedia_ImportKeepsATextType imports an SVG with a declared
+// content_type, as the docs advise. Synapse serves a text format with
+// "; charset=UTF-8" added, and comparing the whole string uploaded the file
+// again on the first plan after the import.
+func TestAccMedia_ImportKeepsATextType(t *testing.T) {
+	testAccSkipUnlessAcc(t)
+	testAccPreCheck(t)
+	const name = "matrix_media.test"
+	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="#0a0"/></svg>`)
+	file := filepath.Join(t.TempDir(), "logo.svg")
+	testAccWriteFile(t, file, svg)
+
+	up, err := testAccClient(t).MX.UploadMedia(context.Background(),
+		mautrix.ReqUploadMedia{ContentBytes: svg, ContentType: "image/svg+xml"})
+	if err != nil {
+		t.Fatalf("upload the file to import: %v", err)
+	}
+	uri := up.ContentURI.String()
+	config := fmt.Sprintf(`
+terraform {
+  required_providers {
+    matrix = { source = "raspbeguy/matrix" }
+  }
+}
+
+provider "matrix" {}
+
+resource "matrix_media" "test" {
+  source       = %q
+  content_type = "image/svg+xml"
+}
+`, file)
+
+	tftest.Test(t, tftest.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tftest.TestStep{
+			{
+				Config:             config,
+				ResourceName:       name,
+				ImportState:        true,
+				ImportStateId:      uri,
+				ImportStatePersist: true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 {
+						return fmt.Errorf("imported %d resources, want 1", len(states))
+					}
+					attrs := states[0].Attributes
+					if attrs["content_sha256"] != sha256Hex(svg) {
+						return fmt.Errorf("content_sha256 = %q, want the hash of the uploaded file", attrs["content_sha256"])
+					}
+					if baseMediaType(attrs["content_type"]) != "image/svg+xml" {
+						return fmt.Errorf("content_type = %q, want image/svg+xml", attrs["content_type"])
+					}
+					return nil
+				},
+			},
+			{
+				// At most an in-place update of content_type. A replacement
+				// would upload a second copy under a new URI.
+				Config: config,
+				Check:  testAccCheckMediaURI(name, &uri, true),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
 			},
 		},
 	})
