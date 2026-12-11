@@ -64,7 +64,7 @@ resource "matrix_user_profile_override" "bot_in_oncall" {
 
 ### Optional
 
-- `avatar_url` (String) Per-room avatar mxc:// URI. Leave it out and this resource does not touch the field, so whatever the room already shows stays, which is normally the global avatar. Set it to an empty string to stop overriding it.
+- `avatar_url` (String) Per-room avatar mxc:// URI. Leave it out and this resource does not touch the field, so whatever the room already shows stays, which is normally the global avatar. Set it to an empty string to stop overriding it. To upload a file, use the `content_uri` of a `matrix_media` resource.
 - `display_name` (String) Per-room display name. Leave it out and this resource does not touch the field, so whatever the room already shows stays, which is normally the global display name. Set it to an empty string to stop overriding it.
 
 ### Read-Only

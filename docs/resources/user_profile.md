@@ -37,7 +37,7 @@ output "bot_user_id" {
 
 ### Optional
 
-- `avatar_url` (String) Avatar mxc:// URI. If unset, reflects whatever's currently on the server.
+- `avatar_url` (String) Avatar mxc:// URI. If unset, reflects whatever's currently on the server. To upload a file, use the `content_uri` of a `matrix_media` resource.
 - `display_name` (String) Display name shown in clients. If unset, reflects whatever's currently on the server.
 
 ### Read-Only

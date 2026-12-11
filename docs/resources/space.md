@@ -26,7 +26,7 @@ resource "matrix_space" "example" {
 
 ### Optional
 
-- `avatar_url` (String) Avatar mxc:// URI (m.room.avatar).
+- `avatar_url` (String) Avatar mxc:// URI (m.room.avatar). To upload a file, use the `content_uri` of a `matrix_media` resource.
 - `history_visibility` (String) Controls who can read the timeline: joined | invited | shared | world_readable. If unset, reflects the homeserver's default. Updatable after creation.
 - `initial_invites` (Set of String) User IDs to invite during room creation. Subsequent changes are ignored — use matrix_room_member.
 - `name` (String) Room name (m.room.name).

@@ -78,7 +78,7 @@ func (r *roomResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 		},
 		"name":       schema.StringAttribute{Optional: true, Description: "Room name (m.room.name)."},
 		"topic":      schema.StringAttribute{Optional: true, Description: "Room topic (m.room.topic)."},
-		"avatar_url": schema.StringAttribute{Optional: true, Description: "Avatar mxc:// URI (m.room.avatar)."},
+		"avatar_url": schema.StringAttribute{Optional: true, Description: "Avatar mxc:// URI (m.room.avatar). To upload a file, use the `content_uri` of a `matrix_media` resource."},
 		"preset": schema.StringAttribute{
 			Optional:      true,
 			Computed:      true,

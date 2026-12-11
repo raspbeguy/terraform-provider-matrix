@@ -62,7 +62,7 @@ func (r *userProfileOverrideResource) Schema(_ context.Context, _ resource.Schem
 			},
 			"avatar_url": schema.StringAttribute{
 				Optional:    true,
-				Description: "Per-room avatar mxc:// URI. Leave it out and this resource does not touch the field, so whatever the room already shows stays, which is normally the global avatar. Set it to an empty string to stop overriding it.",
+				Description: "Per-room avatar mxc:// URI. Leave it out and this resource does not touch the field, so whatever the room already shows stays, which is normally the global avatar. Set it to an empty string to stop overriding it. To upload a file, use the `content_uri` of a `matrix_media` resource.",
 			},
 		},
 	}

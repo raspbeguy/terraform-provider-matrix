@@ -56,7 +56,7 @@ func (r *userProfileResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"avatar_url": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Avatar mxc:// URI. If unset, reflects whatever's currently on the server.",
+				Description: "Avatar mxc:// URI. If unset, reflects whatever's currently on the server. To upload a file, use the `content_uri` of a `matrix_media` resource.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},

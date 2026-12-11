@@ -36,7 +36,8 @@ type matrixProviderModel struct {
 // status codes. That is safe only because every call this provider makes is
 // idempotent, so repeating one converges. A call that is not must disable this
 // and use retryOnRateLimit instead, which repeats a refusal but never an
-// ambiguous failure. /createRoom is the only such call today. See issue #51.
+// ambiguous failure. /createRoom and the media upload are the only such calls
+// today. See issue #51.
 const matrixHTTPRetries = 4
 
 func New(version string) func() provider.Provider {
@@ -154,6 +155,7 @@ func (p *matrixProvider) Resources(_ context.Context) []func() resource.Resource
 		NewRoomServerACLResource,
 		NewUserProfileResource,
 		NewUserProfileOverrideResource,
+		NewMediaResource,
 	}
 }
 
