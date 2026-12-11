@@ -46,8 +46,8 @@ type spaceModel struct {
 // createFailureAdvice returns what to tell a practitioner after /createRoom
 // failed. What to do next depends on whether the room might exist.
 //
-// Creating a room is the one non-idempotent call this provider makes, so an
-// unknown outcome has to be checked by hand. That advice is wrong for a
+// Creating a room is not idempotent and leaves a room behind, so an unknown
+// outcome has to be checked by hand. That advice is wrong for a
 // refusal, which created nothing: it sends someone hunting for a room that is
 // not there, and warns against the retry that is in fact the fix. See #55.
 //
@@ -153,7 +153,7 @@ func createRoomLike(ctx context.Context, c *Client, m *baseRoomModel, encryption
 		})
 	}
 
-	// The one non-idempotent call this provider makes. /createRoom carries no
+	// Not idempotent, like the media upload. /createRoom carries no
 	// transaction id, so a retry after a timeout or a gateway error can make a
 	// second room that nothing ever surfaces. Only a rate limit is repeated,
 	// because the homeserver refused that before doing any work. See issue #51.

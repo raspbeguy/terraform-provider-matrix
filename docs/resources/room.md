@@ -29,7 +29,7 @@ resource "matrix_room" "example" {
 
 ### Optional
 
-- `avatar_url` (String) Avatar mxc:// URI (m.room.avatar).
+- `avatar_url` (String) Avatar mxc:// URI (m.room.avatar). To upload a file, use the `content_uri` of a `matrix_media` resource.
 - `encryption_enabled` (Boolean) If true, enable end-to-end encryption at creation time. Cannot be disabled once set. On import, adopted from m.room.encryption.
 - `history_visibility` (String) Controls who can read the timeline: joined | invited | shared | world_readable. If unset, reflects the homeserver's default. Updatable after creation.
 - `initial_invites` (Set of String) User IDs to invite during room creation. Subsequent changes are ignored — use matrix_room_member.

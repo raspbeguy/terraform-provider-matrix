@@ -29,6 +29,7 @@ Resources:
 | `matrix_room_state` | Arbitrary state-event escape hatch |
 | `matrix_user_profile` | Caller's global profile (display name + avatar) |
 | `matrix_user_profile_override` | Per-room profile override (different displayname/avatar in a specific room) |
+| `matrix_media` | Upload a file from a local path or an HTTP(S) URL, and get the `mxc://` URI that `avatar_url` takes |
 
 Data sources: `matrix_whoami`, `matrix_room` (by alias), `matrix_user`.
 
@@ -147,6 +148,7 @@ terraform import matrix_room_alias.extra '#team-general:example.com'
 terraform import matrix_room_state.pins '!abcDEF:example.com|m.room.pinned_events'
 terraform import matrix_user_profile.bot '@bot:example.com'
 terraform import matrix_user_profile_override.bot_in_oncall '!abcDEF:example.com|@bot:example.com'
+terraform import matrix_media.logo 'mxc://example.com/abcDEFghi123'
 ```
 
 See each resource's docs page for the exact ID format.
@@ -190,7 +192,7 @@ homeserver lists rooms in its public directory.
   changes and not refreshed on `terraform refresh`.
 - Membership transitions are idempotent: re-invoking `invite` on someone who's
   already `join` is a no-op (not a forbidden state event).
-- Creating a room is the one request the provider will not retry after an
+- Creating a room is one of two requests the provider will not retry after an
   ambiguous failure. `POST /createRoom` carries no transaction id, so a timeout
   or a gateway error leaves it unknown whether the homeserver made the room, and
   repeating it can make a second one that nothing surfaces. A rate limit is still
@@ -200,6 +202,16 @@ homeserver lists rooms in its public directory.
   homeserver first, and so does a refusal on a request that carried
   `initial_invites`: a homeserver sends invites after it has made the room, so a
   refusal there leaves the room behind.
+- A media upload is the other one. Each upload stores a new copy, so a timeout
+  or a gateway error is not repeated. Applying again is safe: at worst it leaves
+  an unused copy on the homeserver.
+- `matrix_media` reads `source`, or downloads `source_url`, on every plan, and
+  compares the content with what it uploaded. New content means a new upload
+  with a new `mxc://` URI, and every `avatar_url` that refers to `content_uri`
+  follows it. A new path or URL with the same content uploads nothing. Destroy
+  removes the resource from state only: the Matrix client API has no way to
+  delete media, so the file stays on the homeserver. If the content changes
+  between plan and apply, the apply fails, and a new plan fixes it.
 - A destroy that the homeserver refuses is an error, not a warning. `terraform
   destroy` used to report success over work it never did, so a teardown could
   exit 0 with people still in rooms. The usual cause is power: kicking anyone
