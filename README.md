@@ -45,7 +45,7 @@ terraform {
   required_providers {
     matrix = {
       source  = "raspbeguy/matrix"
-      version = "~> 0.5"
+      version = "~> 0.6"
     }
   }
 }
