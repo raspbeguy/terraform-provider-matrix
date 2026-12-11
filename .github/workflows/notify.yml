@@ -19,34 +19,35 @@ jobs:
           MATRIX_HOMESERVER: ${{ secrets.MATRIX_HOMESERVER }}
           MATRIX_ROOM_ID: ${{ secrets.MATRIX_ROOM_ID }}
           MATRIX_TOKEN: ${{ secrets.MATRIX_TOKEN }}
+          # Anyone can open an issue, so its title and the rest are untrusted.
+          # They reach the script through the environment only, where the shell
+          # reads them as data. An expression written into the script itself is
+          # pasted in before the shell parses it, so a title such as $(...) ran
+          # as a command, with MATRIX_TOKEN in reach.
+          KIND: ${{ github.event_name == 'issues' && 'Issue' || 'PR' }}
+          TITLE: ${{ github.event.issue.title || github.event.pull_request.title }}
+          URL: ${{ github.event.issue.html_url || github.event.pull_request.html_url }}
+          AUTHOR: ${{ github.event.issue.user.login || github.event.pull_request.user.login }}
+          REPO: ${{ github.repository }}
+          TXN: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          case "${{ github.event_name }}" in
-            issues)
-              kind="Issue"
-              title="${{ github.event.issue.title }}"
-              url="${{ github.event.issue.html_url }}"
-              author="${{ github.event.issue.user.login }}"
-              ;;
-            pull_request)
-              kind="PR"
-              title="${{ github.event.pull_request.title }}"
-              url="${{ github.event.pull_request.html_url }}"
-              author="${{ github.event.pull_request.user.login }}"
-              ;;
-          esac
-
-          repo="${{ github.repository }}"
-          body=$(printf 'New %s in %s by %s: %s\n%s' "$kind" "$repo" "$author" "$title" "$url")
-          html=$(printf 'New %s in <b>%s</b> by %s: <a href="%s">%s</a>' "$kind" "$repo" "$author" "$url" "$title")
-
+          # @html escapes each value in the HTML body, so a title cannot add
+          # markup or links to the message.
           payload=$(jq -n \
-            --arg body "$body" \
-            --arg html "$html" \
-            '{msgtype:"m.text", body:$body, format:"org.matrix.custom.html", formatted_body:$html}')
+            --arg kind "$KIND" \
+            --arg repo "$REPO" \
+            --arg author "$AUTHOR" \
+            --arg title "$TITLE" \
+            --arg url "$URL" \
+            '{
+              msgtype: "m.text",
+              body: "New \($kind) in \($repo) by \($author): \($title)\n\($url)",
+              format: "org.matrix.custom.html",
+              formatted_body: "New \($kind) in <b>\($repo | @html)</b> by \($author | @html): <a href=\"\($url | @html)\">\($title | @html)</a>"
+            }')
 
-          txn="${{ github.run_id }}-${{ github.run_attempt }}"
           curl -fsS -X PUT \
             -H "Authorization: Bearer $MATRIX_TOKEN" \
             -H "Content-Type: application/json" \
             -d "$payload" \
-            "$MATRIX_HOMESERVER/_matrix/client/v3/rooms/$MATRIX_ROOM_ID/send/m.room.message/$txn"
+            "$MATRIX_HOMESERVER/_matrix/client/v3/rooms/$MATRIX_ROOM_ID/send/m.room.message/$TXN"
