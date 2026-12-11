@@ -231,6 +231,34 @@ func TestPlanMediaChange(t *testing.T) {
 	}
 }
 
+func TestMediaSourceCheck(t *testing.T) {
+	val, null := types.StringValue, types.StringNull()
+	model := func(source, sourceURL types.String) *mediaModel {
+		return &mediaModel{Source: source, SourceURL: sourceURL}
+	}
+	const a, b = "https://example.com/a.png", "https://example.com/b.png"
+	cases := []struct {
+		name        string
+		plan, prior *mediaModel
+		want        mediaCheck
+	}{
+		{"a file is read", model(val("a.png"), null), model(val("a.png"), null), checkContent},
+		{"a file in place of a URL is read", model(val("a.png"), null), model(null, val(a)), checkContent},
+		{"the same URL is not downloaded", model(null, val(a)), model(null, val(a)), checkSameURL},
+		{"a new URL uploads again", model(null, val(b)), model(null, val(a)), checkNewURL},
+		{"a URL in place of a file uploads again", model(null, val(a)), model(val("a.png"), null), checkNewURL},
+		// An import names no source, so the URL is downloaded to compare it.
+		{"a URL after an import is read", model(null, val(a)), model(null, null), checkContent},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := mediaSourceCheck(c.plan, c.prior); got != c.want {
+				t.Errorf("mediaSourceCheck = %d, want %d", got, c.want)
+			}
+		})
+	}
+}
+
 func TestSameMediaType(t *testing.T) {
 	val, unknown, null := types.StringValue, types.StringUnknown(), types.StringNull()
 	cases := []struct {
@@ -438,6 +466,37 @@ func (f testAccBeforeApply) CheckPlan(context.Context, plancheck.CheckPlanReques
 	f()
 }
 
+// testAccSource serves the file that a source_url names. It counts requests,
+// so that a step can show that a plan downloaded nothing. The provider runs in
+// the test process, so it can reach a local server.
+type testAccSource struct {
+	*httptest.Server
+	content atomic.Value // []byte
+	hits    atomic.Int64
+	down    atomic.Bool
+}
+
+func newTestAccSource(t *testing.T, content []byte) *testAccSource {
+	s := &testAccSource{}
+	s.content.Store(content)
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		s.hits.Add(1)
+		if s.down.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(s.content.Load().([]byte))
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// serve changes the file, and starts the request count again.
+func (s *testAccSource) serve(content []byte) {
+	s.content.Store(content)
+	s.hits.Store(0)
+}
+
 func testAccWriteFile(t *testing.T, name string, data []byte) {
 	t.Helper()
 	if err := os.WriteFile(name, data, 0o600); err != nil {
@@ -445,34 +504,25 @@ func testAccWriteFile(t *testing.T, name string, data []byte) {
 	}
 }
 
-// TestAccMedia_Lifecycle covers what a plan must decide on its own: nothing
-// when the content is the same, a new upload when it changed, an in-place
-// update when only the source moved, and a warning rather than an error when
-// the source cannot be read. Then an import by URI must adopt the file without
-// uploading it again.
+// TestAccMedia_Lifecycle covers what a plan must decide on its own. For a file:
+// nothing when the content is the same, and a new upload when it changed. For a
+// URL: a new upload when the URL changed, and no download at all otherwise.
+// Then an import by URI must adopt the file without uploading it again.
 //
-// Each run leaves two files and one room on the homeserver. A user token can
+// Each run leaves four files and one room on the homeserver. A user token can
 // delete neither.
 func TestAccMedia_Lifecycle(t *testing.T) {
 	testAccSkipUnlessAcc(t)
 	const name = "matrix_media.test"
-	first, second, third := testPNG(t, 100), testPNG(t, 150), testPNG(t, 200)
+	first, second, third, fourth := testPNG(t, 100), testPNG(t, 150), testPNG(t, 200), testPNG(t, 250)
 
 	file := filepath.Join(t.TempDir(), "avatar.png")
 	testAccWriteFile(t, file, first)
-	// The provider runs in this process, so it can reach a local server.
-	var down atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if down.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		_, _ = w.Write(third)
-	}))
-	defer srv.Close()
+	src := newTestAccSource(t, fourth)
 
 	fromFile := testAccMediaConfig(fmt.Sprintf("source = %q", file))
-	fromURL := testAccMediaConfig(fmt.Sprintf("source_url = %q", srv.URL+"/avatar.png"))
+	fromURL := testAccMediaConfig(fmt.Sprintf("source_url = %q", src.URL+"/avatar.png"))
+	fromNewURL := testAccMediaConfig(fmt.Sprintf("source_url = %q", src.URL+"/avatar-2.png"))
 	var uri string
 
 	tftest.Test(t, tftest.TestCase{
@@ -521,28 +571,52 @@ func TestAccMedia_Lifecycle(t *testing.T) {
 				PlanOnly: true,
 			},
 			{
-				// New source, same content.
+				// A URL in place of a file uploads what the URL serves.
 				Config: fromURL,
 				ConfigPlanChecks: tftest.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{
-						plancheck.ExpectResourceAction(name, plancheck.ResourceActionUpdate),
+						plancheck.ExpectResourceAction(name, plancheck.ResourceActionReplace),
 					},
 				},
-				Check: testAccCheckMediaURI(name, &uri, true),
+				Check: tftest.ComposeAggregateTestCheckFunc(
+					testAccCheckMediaURI(name, &uri, false),
+					testAccCaptureMediaURI(name, &uri),
+					tftest.TestCheckResourceAttr(name, "content_sha256", sha256Hex(fourth)),
+					testAccCheckMediaContent(t, name, fourth),
+				),
 			},
 			{
-				Config:   fromURL,
-				PlanOnly: true,
-			},
-			{
-				// The server is down. The upload in state is still good, so
-				// the plan warns and stays empty instead of failing.
-				PreConfig: func() { down.Store(true) },
+				// A new file at the same URL goes unnoticed: a plan compares
+				// the URL alone, and downloads nothing.
+				PreConfig: func() { src.serve(first) },
 				Config:    fromURL,
 				PlanOnly:  true,
 			},
 			{
-				PreConfig:               func() { down.Store(false) },
+				// A new URL uploads again.
+				PreConfig: func() {
+					if n := src.hits.Load(); n != 0 {
+						t.Errorf("a plan with the same URL sent %d requests to it, want none", n)
+					}
+				},
+				Config: fromNewURL,
+				ConfigPlanChecks: tftest.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(name, plancheck.ResourceActionReplace),
+					},
+				},
+				Check: tftest.ComposeAggregateTestCheckFunc(
+					testAccCheckMediaURI(name, &uri, false),
+					tftest.TestCheckResourceAttr(name, "content_sha256", sha256Hex(first)),
+					tftest.TestCheckResourceAttrPair("matrix_room.test", "avatar_url", name, "content_uri"),
+					testAccCheckMediaContent(t, name, first),
+				),
+			},
+			{
+				Config:   fromNewURL,
+				PlanOnly: true,
+			},
+			{
 				ResourceName:            name,
 				ImportState:             true,
 				ImportStateVerify:       true,
@@ -550,6 +624,77 @@ func TestAccMedia_Lifecycle(t *testing.T) {
 			},
 		},
 	})
+}
+
+// TestAccMedia_ImportFromURL imports a file that the configuration takes from a
+// URL. State then names no source, so a plan downloads the URL to compare it.
+// That plan must fail while the URL is down: keeping the upload would record
+// the URL unchecked. Once the apply records the URL, a plan downloads nothing.
+func TestAccMedia_ImportFromURL(t *testing.T) {
+	testAccSkipUnlessAcc(t)
+	testAccPreCheck(t)
+	const name = "matrix_media.test"
+	content := testPNG(t, 70)
+	src := newTestAccSource(t, content)
+
+	up, err := testAccClient(t).MX.UploadMedia(context.Background(),
+		mautrix.ReqUploadMedia{ContentBytes: content, ContentType: "image/png"})
+	if err != nil {
+		t.Fatalf("upload the file to import: %v", err)
+	}
+	uri := up.ContentURI.String()
+	config := fmt.Sprintf(`
+terraform {
+  required_providers {
+    matrix = { source = "raspbeguy/matrix" }
+  }
+}
+
+provider "matrix" {}
+
+resource "matrix_media" "test" {
+  source_url = %q
+}
+`, src.URL+"/avatar.png")
+
+	tftest.Test(t, tftest.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tftest.TestStep{
+			{
+				Config:             config,
+				ResourceName:       name,
+				ImportState:        true,
+				ImportStateId:      uri,
+				ImportStatePersist: true,
+			},
+			{
+				PreConfig:   func() { src.down.Store(true) },
+				Config:      config,
+				ExpectError: regexp.MustCompile(`Failed to read the media source`),
+			},
+			{
+				PreConfig: func() { src.down.Store(false) },
+				Config:    config,
+				ConfigPlanChecks: tftest.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(name, plancheck.ResourceActionUpdate),
+					},
+				},
+				Check: tftest.ComposeAggregateTestCheckFunc(
+					testAccCheckMediaURI(name, &uri, true),
+					tftest.TestCheckResourceAttr(name, "source_url", src.URL+"/avatar.png"),
+				),
+			},
+			{
+				PreConfig: func() { src.serve(testPNG(t, 71)) },
+				Config:    config,
+				PlanOnly:  true,
+			},
+		},
+	})
+	if n := src.hits.Load(); n != 0 {
+		t.Errorf("plans after the apply sent %d requests to the URL, want none", n)
+	}
 }
 
 // TestAccMedia_SourceCreatedDuringApply covers a file that another resource

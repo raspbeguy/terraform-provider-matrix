@@ -4,8 +4,10 @@ page_title: "matrix_media Resource - Matrix"
 subcategory: ""
 description: |-
   Uploads a file to the homeserver's media repository and exposes its mxc:// URI, for use as the avatar_url of a room, a space or a profile.
-  The file comes from a local path (source) or from an HTTP or HTTPS URL (source_url). Once the file is uploaded, the provider reads the source on every plan and compares its SHA-256 with the uploaded one. A change of content uploads the file again, and the new upload gets a new mxc:// URI, so every resource that refers to content_uri follows it in the same apply. A URL that serves different bytes on each request therefore uploads again on every apply.
-  An upload sends what the source holds during apply, so the file can come from another resource in the same configuration. If a plan cannot read the source of a file already uploaded, it warns and keeps that upload.
+  The file comes from a local path (source) or from an HTTP or HTTPS URL (source_url). Each upload gets a new mxc:// URI, so every resource that refers to content_uri follows it in the same apply.
+  A local file is read on every plan, and its SHA-256 is compared with that of the uploaded file. A change of content uploads the file again. If a plan cannot read the file, it warns and keeps the upload.
+  A URL is compared as text, and a plan does not download it: a new URL uploads the file again, and a new file at the same URL goes unnoticed. To follow such a file, add a replace_triggered_by that watches its ETag, as the example shows. After an import, state names no source, so a plan downloads the URL and compares it with the imported file, until an apply records the URL.
+  An upload sends what the source holds during apply, so the file can come from another resource in the same configuration.
   Destroy semantics: removing the resource drops it from state and leaves the file on the homeserver. The Matrix client API has no way to delete uploaded media, so only a homeserver administrator can remove it.
 ---
 
@@ -13,9 +15,13 @@ description: |-
 
 Uploads a file to the homeserver's media repository and exposes its `mxc://` URI, for use as the `avatar_url` of a room, a space or a profile.
 
-The file comes from a local path (`source`) or from an HTTP or HTTPS URL (`source_url`). Once the file is uploaded, the provider reads the source on every plan and compares its SHA-256 with the uploaded one. A change of content uploads the file again, and the new upload gets a new `mxc://` URI, so every resource that refers to `content_uri` follows it in the same apply. A URL that serves different bytes on each request therefore uploads again on every apply.
+The file comes from a local path (`source`) or from an HTTP or HTTPS URL (`source_url`). Each upload gets a new `mxc://` URI, so every resource that refers to `content_uri` follows it in the same apply.
 
-An upload sends what the source holds during apply, so the file can come from another resource in the same configuration. If a plan cannot read the source of a file already uploaded, it warns and keeps that upload.
+A local file is read on every plan, and its SHA-256 is compared with that of the uploaded file. A change of content uploads the file again. If a plan cannot read the file, it warns and keeps the upload.
+
+A URL is compared as text, and a plan does not download it: a new URL uploads the file again, and a new file at the same URL goes unnoticed. To follow such a file, add a `replace_triggered_by` that watches its `ETag`, as the example shows. After an import, state names no source, so a plan downloads the URL and compares it with the imported file, until an apply records the URL.
+
+An upload sends what the source holds during apply, so the file can come from another resource in the same configuration.
 
 Destroy semantics: removing the resource drops it from state and leaves the file on the homeserver. The Matrix client API has no way to delete uploaded media, so only a homeserver administrator can remove it.
 
@@ -23,6 +29,7 @@ Destroy semantics: removing the resource drops it from state and leaves the file
 
 ```terraform
 # Upload a logo kept next to the configuration, and use it as a space avatar.
+# A plan reads the file, and a change of content uploads it again.
 resource "matrix_media" "logo" {
   source = "${path.module}/logo.png"
 }
@@ -32,8 +39,8 @@ resource "matrix_space" "team" {
   avatar_url = matrix_media.logo.content_uri
 }
 
-# Or take the file from an HTTP or HTTPS URL. The provider downloads it on
-# every plan, and uploads it again only when its content changes.
+# Or take the file from an HTTP or HTTPS URL. A plan compares the URL as text
+# and downloads nothing, so only a new URL uploads the file again.
 resource "matrix_media" "bot_avatar" {
   source_url = "https://example.com/assets/bot.png"
 }
@@ -41,6 +48,31 @@ resource "matrix_media" "bot_avatar" {
 resource "matrix_user_profile" "bot" {
   display_name = "Platform Bot"
   avatar_url   = matrix_media.bot_avatar.content_uri
+}
+
+# To follow a file that changes at the same URL, ask the server for its ETag
+# on every plan, and upload the file again when the ETag changes. The server
+# must send an ETag. The Last-Modified header works the same way.
+data "http" "banner" {
+  url    = "https://example.com/assets/banner.png"
+  method = "HEAD"
+}
+
+resource "terraform_data" "banner_version" {
+  input = data.http.banner.response_headers["Etag"]
+}
+
+resource "matrix_media" "banner" {
+  source_url = data.http.banner.url
+
+  lifecycle {
+    replace_triggered_by = [terraform_data.banner_version]
+  }
+}
+
+resource "matrix_room" "announcements" {
+  name       = "Announcements"
+  avatar_url = matrix_media.banner.content_uri
 }
 ```
 
@@ -50,8 +82,8 @@ resource "matrix_user_profile" "bot" {
 ### Optional
 
 - `content_type` (String) MIME type sent with the upload, such as `image/png`. If unset, it is detected from the content, which covers PNG, JPEG, GIF, WebP, BMP and ICO. Set it for other formats, such as SVG or AVIF. A change uploads the file again.
-- `source` (String) Path to a local file to upload. Exactly one of `source` and `source_url` is required. The file can be created by another resource in the same apply. A new path with the same content uploads nothing.
-- `source_url` (String) HTTP or HTTPS URL of a file to download and upload. Exactly one of `source` and `source_url` is required. Once the file is uploaded, the provider downloads it on every plan, so a change on the remote server uploads the file again. A new URL with the same content uploads nothing. Credentials written into the URL show in plan output and in state, like every other attribute.
+- `source` (String) Path to a local file to upload. Exactly one of `source` and `source_url` is required. The provider reads it on every plan, and a change of content uploads the file again. The file can be created by another resource in the same apply. A new path with the same content uploads nothing.
+- `source_url` (String) HTTP or HTTPS URL of a file to download and upload. Exactly one of `source` and `source_url` is required. A new URL uploads the file again, even with the same content. Except after an import, a plan does not download the file, so a new file at the same URL goes unnoticed: see the resource description to follow one. Credentials written into the URL show in plan output and in state, like every other attribute.
 
 ### Read-Only
 

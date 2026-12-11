@@ -205,16 +205,18 @@ homeserver lists rooms in its public directory.
 - A media upload is the other one. Each upload stores a new copy, so a timeout
   or a gateway error is not repeated. Applying again is safe: at worst it leaves
   an unused copy on the homeserver.
-- `matrix_media` reads `source`, or downloads `source_url`, on every plan once
-  the file is uploaded, and compares the content with what it uploaded. New
-  content means a new upload with a new `mxc://` URI, and every `avatar_url`
-  that refers to `content_uri` follows it. A new path or URL with the same
-  content uploads nothing. A URL that serves different bytes on each request
-  therefore uploads again on every apply.
+- `matrix_media` reads a local `source` on every plan, and compares its content
+  with what it uploaded. New content means a new upload with a new `mxc://`
+  URI, and every `avatar_url` that refers to `content_uri` follows it. A new
+  path with the same content uploads nothing.
+- A `source_url` is compared as text, and a plan does not download it. A new
+  URL uploads the file again, and a new file at the same URL goes unnoticed.
+  The `matrix_media` docs show how to follow such a file with its `ETag`. After
+  an import, a plan downloads the URL to compare it with the imported file,
+  until an apply records the URL.
 - An upload sends what the source holds during apply, so `source` can name a
   file that another resource writes in the same apply. A plan that cannot read
-  the source of a file already uploaded warns and keeps that upload, so one
-  unreachable URL does not fail every plan.
+  the local file of an upload warns and keeps that upload.
 - Destroying a `matrix_media` removes it from state only. The Matrix client API
   has no way to delete media, so the file stays on the homeserver.
 - A destroy that the homeserver refuses is an error, not a warning. `terraform

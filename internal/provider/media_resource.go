@@ -66,12 +66,14 @@ func (r *mediaResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 		Description: "Uploads a file to the homeserver's media repository and exposes its `mxc://` URI, " +
 			"for use as the `avatar_url` of a room, a space or a profile.\n\n" +
 			"The file comes from a local path (`source`) or from an HTTP or HTTPS URL (`source_url`). " +
-			"Once the file is uploaded, the provider reads the source on every plan and compares its SHA-256 with the uploaded one. " +
-			"A change of content uploads the file again, and the new upload gets a new `mxc://` URI, " +
-			"so every resource that refers to `content_uri` follows it in the same apply. " +
-			"A URL that serves different bytes on each request therefore uploads again on every apply.\n\n" +
-			"An upload sends what the source holds during apply, so the file can come from another resource in the same configuration. " +
-			"If a plan cannot read the source of a file already uploaded, it warns and keeps that upload.\n\n" +
+			"Each upload gets a new `mxc://` URI, so every resource that refers to `content_uri` follows it in the same apply.\n\n" +
+			"A local file is read on every plan, and its SHA-256 is compared with that of the uploaded file. " +
+			"A change of content uploads the file again. If a plan cannot read the file, it warns and keeps the upload.\n\n" +
+			"A URL is compared as text, and a plan does not download it: a new URL uploads the file again, " +
+			"and a new file at the same URL goes unnoticed. To follow such a file, add a `replace_triggered_by` " +
+			"that watches its `ETag`, as the example shows. After an import, state names no source, " +
+			"so a plan downloads the URL and compares it with the imported file, until an apply records the URL.\n\n" +
+			"An upload sends what the source holds during apply, so the file can come from another resource in the same configuration.\n\n" +
 			"Destroy semantics: removing the resource drops it from state and leaves the file on the homeserver. " +
 			"The Matrix client API has no way to delete uploaded media, so only a homeserver administrator can remove it.",
 		Attributes: map[string]schema.Attribute{
@@ -83,14 +85,16 @@ func (r *mediaResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 			"source": schema.StringAttribute{
 				Optional: true,
 				Description: "Path to a local file to upload. Exactly one of `source` and `source_url` is required. " +
+					"The provider reads it on every plan, and a change of content uploads the file again. " +
 					"The file can be created by another resource in the same apply. " +
 					"A new path with the same content uploads nothing.",
 			},
 			"source_url": schema.StringAttribute{
 				Optional: true,
 				Description: "HTTP or HTTPS URL of a file to download and upload. Exactly one of `source` and `source_url` is required. " +
-					"Once the file is uploaded, the provider downloads it on every plan, so a change on the remote server uploads the file again. " +
-					"A new URL with the same content uploads nothing. " +
+					"A new URL uploads the file again, even with the same content. " +
+					"Except after an import, a plan does not download the file, so a new file at the same URL goes unnoticed: " +
+					"see the resource description to follow one. " +
 					"Credentials written into the URL show in plan output and in state, like every other attribute.",
 			},
 			"content_type": schema.StringAttribute{
@@ -297,9 +301,45 @@ func baseMediaType(s string) string {
 
 func known(v types.String) bool { return !v.IsNull() && !v.IsUnknown() }
 
-// ModifyPlan reads the source of a file already uploaded, so that a plan
-// shows a change of content as a replacement. It runs on every plan, which is
-// what detects a file edited in place or a URL that serves something new.
+// mediaCheck is how a plan for a file already uploaded finds out whether the
+// source changed.
+type mediaCheck int
+
+const (
+	// checkContent reads the source and compares its hash with the upload.
+	checkContent mediaCheck = iota
+	// checkSameURL keeps the upload: the URL did not change, and a URL is
+	// compared as text.
+	checkSameURL
+	// checkNewURL replaces the upload with what the new URL serves at apply.
+	checkNewURL
+)
+
+// mediaSourceCheck picks the mediaCheck for a plan whose sources are known.
+// Pure function, for unit tests.
+//
+// A URL is compared as text, like the URL of a VM image in most providers.
+// Downloading it on every plan made each plan slow for a large file, and
+// dependent on a server that is not part of the configuration.
+//
+// After an import, state names no source. A plan then reads even a URL, until
+// an apply records it, so that a configuration that matches the imported file
+// uploads nothing.
+func mediaSourceCheck(plan, prior *mediaModel) mediaCheck {
+	switch {
+	case !known(plan.SourceURL):
+		return checkContent
+	case plan.SourceURL.Equal(prior.SourceURL):
+		return checkSameURL
+	case known(prior.SourceURL) || known(prior.Source):
+		return checkNewURL
+	}
+	return checkContent
+}
+
+// ModifyPlan finds out whether the source of a file already uploaded changed,
+// so that a plan shows a change as a replacement. A local file is read on every
+// plan. A URL is compared as text, see mediaSourceCheck.
 func (r *mediaResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return // destroy plan
@@ -345,21 +385,46 @@ func (r *mediaResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanR
 		return
 	}
 
+	switch mediaSourceCheck(&plan, &prior) {
+	case checkSameURL:
+		resp.RequiresReplace = append(resp.RequiresReplace,
+			planMediaChange(&plan, config.ContentType, &prior, prior.ContentSHA256.ValueString(), nil)...)
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+		return
+	case checkNewURL:
+		plan.ContentSHA256 = types.StringUnknown()
+		if config.ContentType.IsNull() {
+			plan.ContentType = types.StringUnknown()
+		}
+		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("source_url"))
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+		return
+	}
+
 	data, err := readMediaSource(ctx, r.httpClient(), plan.Source, plan.SourceURL)
 	switch {
 	case err == nil:
 		resp.RequiresReplace = append(resp.RequiresReplace,
 			planMediaChange(&plan, config.ContentType, &prior, sha256Hex(data), data)...)
-	case known(prior.ContentSHA256):
-		// The file is uploaded and still usable. One unreachable URL must not
-		// fail every plan of the configuration, so keep the upload, say why
-		// nothing was compared, and let the next plan that can read it try.
+	case known(plan.Source) && known(prior.ContentSHA256):
+		// The file is uploaded and still usable. A file that is missing on
+		// this machine, or not written yet, must not fail every plan of the
+		// configuration, so keep the upload, say why nothing was compared,
+		// and let the next plan that can read it try.
 		resp.Diagnostics.AddWarning("Could not read the media source",
 			err.Error()+"\n\nThe file already uploaded as "+prior.ContentURI.ValueString()+
 				" stays in use, and this plan cannot tell whether the source changed. "+
 				"The next plan that can read the source compares it again.")
 		resp.RequiresReplace = append(resp.RequiresReplace,
 			planMediaChange(&plan, config.ContentType, &prior, prior.ContentSHA256.ValueString(), nil)...)
+	case known(plan.SourceURL):
+		// Only the first plan after an import downloads a URL. Keeping the
+		// upload here would record the URL unchecked, and no later plan
+		// downloads it, so the plan stops instead.
+		resp.Diagnostics.AddError("Failed to read the media source", err.Error()+
+			"\n\nAfter an import, a plan downloads source_url to compare it with "+
+			prior.ContentURI.ValueString()+", until an apply records the URL. Plan again when the URL answers.")
+		return
 	default:
 		resp.Diagnostics.AddError("Failed to read the media source", err.Error())
 		return
