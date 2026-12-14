@@ -38,6 +38,7 @@ func (d *roomDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 	resp.Schema = schema.Schema{
 		Description: "Resolves a Matrix room by alias.\n\n" +
 			"`name`, `topic` and `avatar_url` are read from room state, which a homeserver shows to a member of the room, and to anyone when the room's history visibility is `world_readable`. They are null when the homeserver refuses to show them, and null when the room does not set them.\n\n" +
+			"They are null too when the account is no longer joined, for example because it left or was banned, and the homeserver does not confirm that it shows the current values. A homeserver can answer such an account with the values at the time its membership changed, and old values would look current. The data source reads the account's own membership first. When it is not `join`, the data source asks the homeserver whether it shows the current state, with `GET /joined_members`.\n\n" +
 			"Any other failure to read them is an error. A data source has no earlier value to fall back on, so a null it reports flows into whatever consumes it, and a plan that removes a name because a gateway was restarting looks exactly like one that removes it on purpose.",
 		Attributes: map[string]schema.Attribute{
 			"alias":      schema.StringAttribute{Required: true},
@@ -90,6 +91,40 @@ func (d *roomDataSource) readOptionalState(ctx context.Context, roomID id.RoomID
 	return found
 }
 
+// showsCurrentState reports whether the state that the homeserver shows the
+// account is current, so that the three reads are worth doing.
+//
+// Synapse answers an account that left the room with the state at its leave
+// event, from get_room_data with allow_departed_users=True, so the name of a
+// room the account was removed from comes back as the name it had then. The
+// account's own m.room.member comes back the same way, and stateIsCurrent uses
+// it to tell the cases apart.
+//
+// A refusal here means the three reads would be refused too, so they are not
+// made and the attributes stay null. getState turns a 404, an account that was
+// never in a world_readable room, into an empty membership, and the state that
+// account sees is current. Any other failure is reported, for the reason
+// readOptionalState gives.
+func (d *roomDataSource) showsCurrentState(ctx context.Context, roomID id.RoomID, diags *diag.Diagnostics) bool {
+	const untrusted = "\n\nThe attributes this data source reads from room state cannot be " +
+		"trusted after this, so it reports the failure rather than a null that a plan " +
+		"would read as a deliberate change."
+	membership, _, err := readMembership(ctx, d.client, roomID, d.client.MX.UserID)
+	if err != nil {
+		if forbiddenErr(err) {
+			return false
+		}
+		diags.AddError("Failed to read "+event.StateMember.Type, err.Error()+untrusted)
+		return false
+	}
+	current, err := stateIsCurrent(ctx, d.client, roomID, membership)
+	if err != nil {
+		diags.AddError("Failed to read /joined_members", err.Error()+untrusted)
+		return false
+	}
+	return current
+}
+
 func (d *roomDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var cfg roomDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
@@ -114,17 +149,19 @@ func (d *roomDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	cfg.Topic = types.StringNull()
 	cfg.AvatarURL = types.StringNull()
 
-	var name event.RoomNameEventContent
-	if d.readOptionalState(ctx, res.RoomID, event.StateRoomName, &name, &resp.Diagnostics) && name.Name != "" {
-		cfg.Name = types.StringValue(name.Name)
-	}
-	var topic event.TopicEventContent
-	if d.readOptionalState(ctx, res.RoomID, event.StateTopic, &topic, &resp.Diagnostics) && topic.Topic != "" {
-		cfg.Topic = types.StringValue(topic.Topic)
-	}
-	var avatar event.RoomAvatarEventContent
-	if d.readOptionalState(ctx, res.RoomID, event.StateRoomAvatar, &avatar, &resp.Diagnostics) && !avatar.URL.ParseOrIgnore().IsEmpty() {
-		cfg.AvatarURL = types.StringValue(string(avatar.URL))
+	if d.showsCurrentState(ctx, res.RoomID, &resp.Diagnostics) {
+		var name event.RoomNameEventContent
+		if d.readOptionalState(ctx, res.RoomID, event.StateRoomName, &name, &resp.Diagnostics) && name.Name != "" {
+			cfg.Name = types.StringValue(name.Name)
+		}
+		var topic event.TopicEventContent
+		if d.readOptionalState(ctx, res.RoomID, event.StateTopic, &topic, &resp.Diagnostics) && topic.Topic != "" {
+			cfg.Topic = types.StringValue(topic.Topic)
+		}
+		var avatar event.RoomAvatarEventContent
+		if d.readOptionalState(ctx, res.RoomID, event.StateRoomAvatar, &avatar, &resp.Diagnostics) && !avatar.URL.ParseOrIgnore().IsEmpty() {
+			cfg.AvatarURL = types.StringValue(string(avatar.URL))
+		}
 	}
 	if resp.Diagnostics.HasError() {
 		// Nothing is set from a read that failed, so no half-filled object
