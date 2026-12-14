@@ -31,10 +31,21 @@ Resources:
 | `matrix_user_profile_override` | Per-room profile override (different displayname/avatar in a specific room) |
 | `matrix_media` | Upload a file from a local path or an HTTP(S) URL, and get the `mxc://` URI that `avatar_url` takes |
 
-Data sources: `matrix_whoami`, `matrix_room` (by alias), `matrix_room_members`, `matrix_user`.
+Data sources:
 
-A space is a room, so `room_id` in every `matrix_room_*` resource and in
-`matrix_room_members` accepts the ID of a space too.
+| Data source | Purpose |
+|---|---|
+| `matrix_whoami` | The account of the access token |
+| `matrix_room` | Resolve an alias to a room or space, with its name, topic and avatar |
+| `matrix_room_members` | The members of a room or space, for a check of who is in it |
+| `matrix_room_state` | The state events of one type, for anything without a typed data source |
+| `matrix_room_power_levels` | Power levels with the defaults of the specification, and the creators of a version 12 room |
+| `matrix_space_children` | The children of a space |
+| `matrix_space_parents` | The parent spaces of a room, with the test of the specification applied |
+| `matrix_user` | A user's public profile |
+
+A space is a room, so `room_id` in every `matrix_room_*` resource and data
+source accepts the ID of a space too.
 
 ## Install
 
@@ -201,6 +212,18 @@ homeserver lists rooms in its public directory.
   can answer with the members at the time its membership changed. The data
   source then reports an error, unless the homeserver confirms with
   `GET /joined_members` that it shows the current members.
+- `matrix_room_state`, `matrix_room_power_levels`, `matrix_space_children` and
+  `matrix_space_parents` read the whole state of a room, because Matrix has no
+  endpoint for the state events of one type. A room with many members gives a
+  large response. `matrix_space_parents` also reads each parent space.
+- If the account is no longer joined to a room, for example because it left,
+  the homeserver can answer with the state at the time its membership changed.
+  Those data sources then report an error, unless the homeserver confirms with
+  `GET /joined_members` that it shows the current state.
+- `matrix_space_parents` leaves out a link to a parent space that the account
+  cannot read, as the specification tells clients to do. It lists that parent
+  in `unverified_room_ids`.
+- `matrix_space_children` lists the direct children of a space only.
 - Creating a room is one of two requests the provider will not retry after an
   ambiguous failure. `POST /createRoom` carries no transaction id, so a timeout
   or a gateway error leaves it unknown whether the homeserver made the room, and
