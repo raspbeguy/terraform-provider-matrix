@@ -3,7 +3,7 @@
 page_title: "matrix_room Data Source - Matrix"
 subcategory: ""
 description: |-
-  Resolves a Matrix room by alias.
+  Resolves a Matrix room or space by alias. A space is a room, so the alias of a space works the same way.
   name, topic and avatar_url are read from room state, which a homeserver shows to a member of the room, and to anyone when the room's history visibility is world_readable. They are null when the homeserver refuses to show them, and null when the room does not set them.
   They are null too when the account is no longer joined, for example because it left or was banned, and the homeserver does not confirm that it shows the current values. A homeserver can answer such an account with the values at the time its membership changed, and old values would look current. The data source reads the account's own membership first. When it is not join, the data source asks the homeserver whether it shows the current state, with GET /joined_members.
   Any other failure to read them is an error. A data source has no earlier value to fall back on, so a null it reports flows into whatever consumes it, and a plan that removes a name because a gateway was restarting looks exactly like one that removes it on purpose.
@@ -11,7 +11,7 @@ description: |-
 
 # matrix_room (Data Source)
 
-Resolves a Matrix room by alias.
+Resolves a Matrix room or space by alias. A space is a room, so the alias of a space works the same way.
 
 `name`, `topic` and `avatar_url` are read from room state, which a homeserver shows to a member of the room, and to anyone when the room's history visibility is `world_readable`. They are null when the homeserver refuses to show them, and null when the room does not set them.
 

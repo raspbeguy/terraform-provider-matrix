@@ -163,6 +163,7 @@ func (p *matrixProvider) DataSources(_ context.Context) []func() datasource.Data
 	return []func() datasource.DataSource{
 		NewWhoamiDataSource,
 		NewRoomDataSource,
+		NewRoomMembersDataSource,
 		NewUserDataSource,
 	}
 }

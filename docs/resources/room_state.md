@@ -3,14 +3,14 @@
 page_title: "matrix_room_state Resource - Matrix"
 subcategory: ""
 description: |-
-  Sends an arbitrary state event. Escape hatch for anything not covered by typed resources.
+  Sends an arbitrary state event to a room or a space. Escape hatch for anything not covered by typed resources. A space is a room, so room_id accepts the ID of either.
   An event type that a typed resource owns is refused. Two resources cannot own one event: each apply writes one value, each refresh reads the other, and the plan never settles. The error names the resource to use.
   Destroy clears the event content, because Matrix has no way to remove a state event. For m.room.power_levels and m.room.server_acl that cannot be undone, so this resource refuses to clear them. Use terraform state rm on such a resource instead.
 ---
 
 # matrix_room_state (Resource)
 
-Sends an arbitrary state event. Escape hatch for anything not covered by typed resources.
+Sends an arbitrary state event to a room or a space. Escape hatch for anything not covered by typed resources. A space is a room, so `room_id` accepts the ID of either.
 
 An event type that a typed resource owns is refused. Two resources cannot own one event: each apply writes one value, each refresh reads the other, and the plan never settles. The error names the resource to use.
 
@@ -51,7 +51,7 @@ resource "matrix_room_state" "widget" {
 
 - `content_json` (String) JSON-encoded state event content. Compared semantically, so whitespace/key order don't trigger drift.
 - `event_type` (String)
-- `room_id` (String)
+- `room_id` (String) ID of the room or space.
 
 ### Optional
 
