@@ -155,6 +155,7 @@ func (p *matrixProvider) Resources(_ context.Context) []func() resource.Resource
 		NewRoomServerACLResource,
 		NewUserProfileResource,
 		NewUserProfileOverrideResource,
+		NewAccountDataResource,
 		NewMediaResource,
 	}
 }
@@ -162,6 +163,7 @@ func (p *matrixProvider) Resources(_ context.Context) []func() resource.Resource
 func (p *matrixProvider) DataSources(_ context.Context) []func() datasource.DataSource {
 	return []func() datasource.DataSource{
 		NewWhoamiDataSource,
+		NewAccountDataDataSource,
 		NewRoomDataSource,
 		NewRoomMembersDataSource,
 		NewSpaceChildrenDataSource,
