@@ -131,7 +131,7 @@ func (r *roomStateResource) Metadata(_ context.Context, req resource.MetadataReq
 func (r *roomStateResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	forceNew := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	resp.Schema = schema.Schema{
-		Description: "Sends an arbitrary state event. Escape hatch for anything not covered by typed resources.\n\n" +
+		Description: "Sends an arbitrary state event to a room or a space. Escape hatch for anything not covered by typed resources. A space is a room, so `room_id` accepts the ID of either.\n\n" +
 			"An event type that a typed resource owns is refused. Two resources cannot own one event: each apply writes one value, each refresh reads the other, and the plan never settles. The error names the resource to use.\n\n" +
 			"Destroy clears the event content, because Matrix has no way to remove a state event. For `m.room.power_levels` and `m.room.server_acl` that cannot be undone, so this resource refuses to clear them. Use `terraform state rm` on such a resource instead.",
 		Attributes: map[string]schema.Attribute{
@@ -139,7 +139,7 @@ func (r *roomStateResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 				Computed: true, Description: "Composite: <room_id>|<event_type>|<state_key>.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"room_id":    schema.StringAttribute{Required: true, PlanModifiers: forceNew},
+			"room_id":    schema.StringAttribute{Required: true, PlanModifiers: forceNew, Description: "ID of the room or space."},
 			"event_type": schema.StringAttribute{Required: true, PlanModifiers: forceNew},
 			"state_key":  schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: append(forceNew, stringplanmodifier.UseStateForUnknown()), Description: "Defaults to empty string."},
 			"content_json": schema.StringAttribute{

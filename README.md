@@ -31,7 +31,10 @@ Resources:
 | `matrix_user_profile_override` | Per-room profile override (different displayname/avatar in a specific room) |
 | `matrix_media` | Upload a file from a local path or an HTTP(S) URL, and get the `mxc://` URI that `avatar_url` takes |
 
-Data sources: `matrix_whoami`, `matrix_room` (by alias), `matrix_user`.
+Data sources: `matrix_whoami`, `matrix_room` (by alias), `matrix_room_members`, `matrix_user`.
+
+A space is a room, so `room_id` in every `matrix_room_*` resource and in
+`matrix_room_members` accepts the ID of a space too.
 
 ## Install
 
@@ -192,6 +195,12 @@ homeserver lists rooms in its public directory.
   changes and not refreshed on `terraform refresh`.
 - Membership transitions are idempotent: re-invoking `invite` on someone who's
   already `join` is a no-op (not a forbidden state event).
+- `matrix_room_members` lists the members of one room or space. The members of
+  a space are not the members of its child rooms, so read each child room. If
+  the account is no longer joined, for example because it left, the homeserver
+  can answer with the members at the time its membership changed. The data
+  source then reports an error, unless the homeserver confirms with
+  `GET /joined_members` that it shows the current members.
 - Creating a room is one of two requests the provider will not retry after an
   ambiguous failure. `POST /createRoom` carries no transaction id, so a timeout
   or a gateway error leaves it unknown whether the homeserver made the room, and

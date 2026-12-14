@@ -3,13 +3,13 @@
 page_title: "matrix_room_member Resource - Matrix"
 subcategory: ""
 description: |-
-  Manages one user's membership in a room from the caller's perspective.
+  Manages one user's membership in a room or a space from the caller's perspective. A space is a room, so room_id accepts the ID of either.
   This resource is declarative: as long as the HCL says membership = "invite", the provider keeps the room reconciled to that intent. If the user accepts the invite and later leaves the room, the next terraform apply will re-invite them, since "leave" no longer matches the declared "invite". To stop reconciling, either terraform state rm the resource (drops it from state, leaves the server alone) or add a lifecycle { ignore_changes = [membership] } block (initial invite still fires; subsequent leaves are ignored).
 ---
 
 # matrix_room_member (Resource)
 
-Manages one user's membership in a room from the caller's perspective.
+Manages one user's membership in a room or a space from the caller's perspective. A space is a room, so `room_id` accepts the ID of either.
 
 This resource is declarative: as long as the HCL says `membership = "invite"`, the provider keeps the room reconciled to that intent. If the user accepts the invite and later leaves the room, the next `terraform apply` will re-invite them, since `"leave"` no longer matches the declared `"invite"`. To stop reconciling, either `terraform state rm` the resource (drops it from state, leaves the server alone) or add a `lifecycle { ignore_changes = [membership] }` block (initial invite still fires; subsequent leaves are ignored).
 
@@ -29,7 +29,7 @@ resource "matrix_room_member" "invite_bob" {
 ### Required
 
 - `membership` (String) Desired membership: invite | join | leave | ban | knock. Read as "at least": if you declare `invite` and the user later accepts (membership becomes `join`), no drift is reported because `join` semantically satisfies `invite`. Same for `leave` ⊆ `ban`, and `knock` ⊆ `invite`/`join`.
-- `room_id` (String)
+- `room_id` (String) ID of the room or space.
 - `user_id` (String)
 
 ### Optional
