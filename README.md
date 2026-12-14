@@ -31,7 +31,7 @@ Resources:
 | `matrix_user_profile_override` | Per-room profile override (different displayname/avatar in a specific room) |
 | `matrix_media` | Upload a file from a local path or an HTTP(S) URL, and get the `mxc://` URI that `avatar_url` takes |
 
-Data sources: `matrix_whoami`, `matrix_room` (by alias), `matrix_room_members`, `matrix_user`.
+Data sources: `matrix_whoami`, `matrix_room` (by alias), `matrix_room_members`, `matrix_space_children`, `matrix_user`.
 
 A space is a room, so `room_id` in every `matrix_room_*` resource and in
 `matrix_room_members` accepts the ID of a space too.
@@ -201,6 +201,10 @@ homeserver lists rooms in its public directory.
   can answer with the members at the time its membership changed. The data
   source then reports an error, unless the homeserver confirms with
   `GET /joined_members` that it shows the current members.
+- `matrix_space_children` lists the direct children of a space only. It reads
+  the whole state of the space, so a space with many members gives a large
+  response. If the account left the space, the data source reports an error:
+  the homeserver then answers with the state at the time the account left.
 - Creating a room is one of two requests the provider will not retry after an
   ambiguous failure. `POST /createRoom` carries no transaction id, so a timeout
   or a gateway error leaves it unknown whether the homeserver made the room, and
