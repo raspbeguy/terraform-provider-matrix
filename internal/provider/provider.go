@@ -166,6 +166,7 @@ func (p *matrixProvider) DataSources(_ context.Context) []func() datasource.Data
 		NewAccountDataDataSource,
 		NewRoomDataSource,
 		NewRoomMembersDataSource,
+		NewJoinedRoomsDataSource,
 		NewSpaceChildrenDataSource,
 		NewSpaceParentsDataSource,
 		NewRoomStateDataSource,

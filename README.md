@@ -40,6 +40,7 @@ Data sources:
 | `matrix_account_data` | One entry of the account data of the caller, such as `m.direct` |
 | `matrix_room` | Resolve an alias to a room or space, with its name, topic and avatar |
 | `matrix_room_members` | The members of a room or space, for a check of who is in it |
+| `matrix_joined_rooms` | The rooms and spaces that the caller joined, for a check of where it is |
 | `matrix_room_state` | The state events of one type, for anything without a typed data source |
 | `matrix_room_power_levels` | Power levels with the defaults of the specification, and the creators of a version 12 room |
 | `matrix_space_children` | The children of a space |
