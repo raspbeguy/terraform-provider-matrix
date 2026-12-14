@@ -38,6 +38,7 @@ Data sources:
 |---|---|
 | `matrix_whoami` | The account of the access token |
 | `matrix_account_data` | One entry of the account data of the caller, such as `m.direct` |
+| `matrix_homeserver` | The versions, room versions, capabilities and upload limit of the homeserver, for a `precondition` |
 | `matrix_room` | Resolve an alias to a room or space, with its name, topic and avatar |
 | `matrix_room_members` | The members of a room or space, for a check of who is in it |
 | `matrix_joined_rooms` | The rooms and spaces that the caller joined, for a check of where it is |
