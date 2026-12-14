@@ -3,8 +3,9 @@
 [![ci](https://github.com/raspbeguy/terraform-provider-matrix/actions/workflows/ci.yml/badge.svg)](https://github.com/raspbeguy/terraform-provider-matrix/actions/workflows/ci.yml)
 
 A Terraform / OpenTofu provider for managing [Matrix](https://matrix.org) rooms,
-spaces, membership, power levels, and arbitrary state events from a user
-account. Built on
+spaces, membership, power levels, arbitrary state events, profiles, media and
+account data from a user account. Its data sources read the same objects, and
+what the homeserver offers, for `check` blocks and preconditions. Built on
 [`terraform-plugin-framework`](https://github.com/hashicorp/terraform-plugin-framework)
 and [`mautrix-go`](https://github.com/mautrix/go).
 
@@ -63,7 +64,7 @@ terraform {
   required_providers {
     matrix = {
       source  = "raspbeguy/matrix"
-      version = "~> 0.6"
+      version = "~> 0.7"
     }
   }
 }
@@ -167,6 +168,8 @@ terraform import matrix_room_state.pins '!abcDEF:example.com|m.room.pinned_event
 terraform import matrix_user_profile.bot '@bot:example.com'
 terraform import matrix_user_profile_override.bot_in_oncall '!abcDEF:example.com|@bot:example.com'
 terraform import matrix_media.logo 'mxc://example.com/abcDEFghi123'
+terraform import matrix_account_data.ignored_users 'm.ignored_user_list'
+terraform import matrix_account_data.ops_settings '!abcDEF:example.com|com.example.bot.room_settings'
 ```
 
 See each resource's docs page for the exact ID format.
