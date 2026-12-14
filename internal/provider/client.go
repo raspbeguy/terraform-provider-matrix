@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -19,6 +20,13 @@ import (
 
 type Client struct {
 	MX *mautrix.Client
+
+	// accountDataMu serializes the writes of matrix_account_data, and guards
+	// accountDataWritten. See accountDataWrittenHere.
+	accountDataMu sync.Mutex
+	// accountDataWritten holds the IDs of the entries that a Create or an
+	// Update wrote with this client.
+	accountDataWritten map[string]struct{}
 }
 
 func clientFromResource(req resource.ConfigureRequest) (*Client, error) {

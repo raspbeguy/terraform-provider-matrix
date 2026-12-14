@@ -30,12 +30,14 @@ Resources:
 | `matrix_user_profile` | Caller's global profile (display name + avatar) |
 | `matrix_user_profile_override` | Per-room profile override (different displayname/avatar in a specific room) |
 | `matrix_media` | Upload a file from a local path or an HTTP(S) URL, and get the `mxc://` URI that `avatar_url` takes |
+| `matrix_account_data` | One entry of the account data of the caller, global or for one room, such as a bot's configuration or `m.ignored_user_list` |
 
 Data sources:
 
 | Data source | Purpose |
 |---|---|
 | `matrix_whoami` | The account of the access token |
+| `matrix_account_data` | One entry of the account data of the caller, such as `m.direct` |
 | `matrix_room` | Resolve an alias to a room or space, with its name, topic and avatar |
 | `matrix_room_members` | The members of a room or space, for a check of who is in it |
 | `matrix_room_state` | The state events of one type, for anything without a typed data source |
@@ -224,6 +226,15 @@ homeserver lists rooms in its public directory.
   cannot read, as the specification tells clients to do. It lists that parent
   in `unverified_room_ids`.
 - `matrix_space_children` lists the direct children of a space only.
+- The Matrix specification has no way to delete account data, so destroying a
+  `matrix_account_data` writes an empty object. The provider reads an empty
+  object as no entry. The homeserver manages `m.fully_read` and `m.push_rules`
+  itself, so the resource refuses them. It also refuses the types that hold the
+  secrets of end-to-end encryption, because destroy would erase them for good.
+- Creating a `matrix_account_data` over an entry that the account already
+  holds, with other content, is an error. Creating would replace that content,
+  for example a list of ignored users that a client wrote. Import the entry
+  first: the plan then shows the change.
 - Creating a room is one of two requests the provider will not retry after an
   ambiguous failure. `POST /createRoom` carries no transaction id, so a timeout
   or a gateway error leaves it unknown whether the homeserver made the room, and

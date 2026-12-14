@@ -3,7 +3,11 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"math/big"
 	"reflect"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 )
@@ -48,14 +52,87 @@ func (jsonSemanticEqualityModifier) PlanModifyString(_ context.Context, req plan
 	if req.StateValue.IsNull() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
 		return
 	}
-	var a, b any
-	if err := json.Unmarshal([]byte(req.StateValue.ValueString()), &a); err != nil {
-		return
-	}
-	if err := json.Unmarshal([]byte(req.PlanValue.ValueString()), &b); err != nil {
-		return
-	}
-	if reflect.DeepEqual(a, b) {
+	if equal, err := jsonEqual(req.StateValue.ValueString(), req.PlanValue.ValueString()); err == nil && equal {
 		resp.PlanValue = req.StateValue
+	}
+}
+
+// jsonEqual reports whether a and b hold the same JSON value, whatever the
+// whitespace and the key order.
+//
+// Numbers compare by value, so 1, 1.0 and 1e0 are equal. They are not decoded
+// into float64, which would make two integers above 2^53 that differ in their
+// last digits look equal, and a change to such a number would never reach the
+// plan.
+func jsonEqual(a, b string) (bool, error) {
+	va, err := decodeJSONNumbers(a)
+	if err != nil {
+		return false, err
+	}
+	vb, err := decodeJSONNumbers(b)
+	if err != nil {
+		return false, err
+	}
+	return jsonValuesEqual(va, vb), nil
+}
+
+func decodeJSONNumbers(s string) (any, error) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("text after the JSON value")
+	}
+	return v, nil
+}
+
+// jsonNumberPrecision is wide enough to hold an integer of 300 digits exactly.
+// Two different numbers that round to the same value at this precision do not
+// occur in practice. big.Float keeps the exponent apart from the digits, so a
+// value such as 1e999999999 costs no more memory than 1.
+const jsonNumberPrecision = 1024
+
+func jsonValuesEqual(a, b any) bool {
+	switch x := a.(type) {
+	case json.Number:
+		y, ok := b.(json.Number)
+		if !ok {
+			return false
+		}
+		if x == y {
+			return true
+		}
+		fx, _, errX := big.ParseFloat(string(x), 10, jsonNumberPrecision, big.ToNearestEven)
+		fy, _, errY := big.ParseFloat(string(y), 10, jsonNumberPrecision, big.ToNearestEven)
+		return errX == nil && errY == nil && fx.Cmp(fy) == 0
+	case map[string]any:
+		y, ok := b.(map[string]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for key, vx := range x {
+			vy, ok := y[key]
+			if !ok || !jsonValuesEqual(vx, vy) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !jsonValuesEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	default:
+		// string, bool or nil.
+		return reflect.DeepEqual(a, b)
 	}
 }
