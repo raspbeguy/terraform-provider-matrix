@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -99,52 +98,28 @@ func (d *spaceChildrenDataSource) Configure(_ context.Context, req datasource.Co
 	d.client = c
 }
 
-// rawStateEvent keeps the content as bytes, so that one field of the wrong type
-// in one event does not fail the whole response.
-type rawStateEvent struct {
-	Type     string          `json:"type"`
-	StateKey *string         `json:"state_key"`
-	Content  json.RawMessage `json:"content"`
-}
-
-// spaceChildLink keeps each field as bytes for the same reason. The
-// specification tells clients to ignore a field of the wrong type, not the
-// whole link.
-type spaceChildLink struct {
-	Via       json.RawMessage `json:"via"`
-	Order     json.RawMessage `json:"order"`
-	Suggested json.RawMessage `json:"suggested"`
-}
-
 // parseSpaceChild returns the link that content describes, and false when
-// clients ignore it. A link needs a via that is a non-empty list of strings:
-// that is the test Synapse applies in _has_valid_via, and an empty content is
-// how matrix_space_child removes a link.
+// clients ignore it. The specification tells clients to ignore a field of the
+// wrong type, not the whole link, so only via can drop it.
 func parseSpaceChild(content json.RawMessage) (spaceChildEntryModel, bool) {
-	var link spaceChildLink
+	var link struct {
+		Via       json.RawMessage `json:"via"`
+		Order     json.RawMessage `json:"order"`
+		Suggested json.RawMessage `json:"suggested"`
+	}
 	if err := json.Unmarshal(content, &link); err != nil {
 		return spaceChildEntryModel{}, false
 	}
-	// Pointers, because JSON null decodes into a string without an error.
-	var via []*string
-	if err := json.Unmarshal(link.Via, &via); err != nil || len(via) == 0 {
+	via, ok := parseVia(link.Via)
+	if !ok {
 		return spaceChildEntryModel{}, false
 	}
-	var entry spaceChildEntryModel
-	for _, server := range via {
-		if server == nil {
-			return spaceChildEntryModel{}, false
-		}
-		entry.Via = append(entry.Via, *server)
-	}
+	entry := spaceChildEntryModel{Via: via, Order: types.StringNull(), Suggested: jsonTrue(link.Suggested)}
+	// A pointer, because JSON null decodes into a string without an error.
 	var order *string
 	if json.Unmarshal(link.Order, &order) == nil && order != nil && validSpaceOrder(*order) {
 		entry.Order = types.StringValue(*order)
-	} else {
-		entry.Order = types.StringNull()
 	}
-	var suggested bool
-	entry.Suggested = json.Unmarshal(link.Suggested, &suggested) == nil && suggested
 	return entry, true
 }
 
@@ -163,77 +138,37 @@ func validSpaceOrder(order string) bool {
 	return true
 }
 
-// listSpaceChildren returns the children of spaceID, keyed by room ID.
-//
-// It reads the whole state, because no endpoint returns the state events of one
-// type. That state also holds m.room.create, which says whether spaceID is a
-// space, and the caller's own m.room.member, which stateIsCurrent uses to tell
-// whether the state is current.
+// listSpaceChildren returns the children of spaceID, keyed by room ID. The
+// state also holds m.room.create, which says whether spaceID is a space.
 func listSpaceChildren(ctx context.Context, c *Client, spaceID id.RoomID) (map[string]spaceChildEntryModel, error) {
-	var state []rawStateEvent
-	_, err := c.MX.MakeRequest(ctx, http.MethodGet, c.MX.BuildClientURL("v3", "rooms", spaceID, "state"), nil, &state)
-	if err != nil {
-		if forbiddenErr(err) {
-			return nil, fmt.Errorf("%w\n\nA homeserver shows the state of a space to an account that is in it, "+
-				"and to anyone when the space's history visibility is world_readable. Make %s join the space, "+
-				"or remove this data source", err, c.MX.UserID)
-		}
-		return nil, err
-	}
-
-	var (
-		createFound bool
-		roomType    string
-		own         string
-		children    = map[string]spaceChildEntryModel{}
-	)
-	for _, evt := range state {
-		if evt.StateKey == nil {
-			continue
-		}
-		switch evt.Type {
-		case event.StateCreate.Type:
-			if *evt.StateKey != "" {
-				continue
-			}
-			var create struct {
-				Type json.RawMessage `json:"type"`
-			}
-			if err := json.Unmarshal(evt.Content, &create); err != nil {
-				return nil, fmt.Errorf("the m.room.create event of %s is not valid: %w", spaceID, err)
-			}
-			createFound = true
-			_ = json.Unmarshal(create.Type, &roomType)
-		case event.StateMember.Type:
-			if *evt.StateKey != string(c.MX.UserID) {
-				continue
-			}
-			var m membershipOnly
-			if err := json.Unmarshal(evt.Content, &m); err != nil {
-				return nil, fmt.Errorf("the m.room.member event for %s is not valid: %w", c.MX.UserID, err)
-			}
-			own = string(m.Membership)
-		case event.StateSpaceChild.Type:
-			if *evt.StateKey == "" {
-				continue
-			}
-			if entry, ok := parseSpaceChild(evt.Content); ok {
-				children[*evt.StateKey] = entry
-			}
-		}
-	}
-	current, err := stateIsCurrent(ctx, c, spaceID, own)
+	state, err := readRoomState(ctx, c, spaceID, "space")
 	if err != nil {
 		return nil, err
 	}
-	if !current {
-		return nil, &notJoinedError{userID: c.MX.UserID, roomID: spaceID, membership: own, what: "state", noun: "space"}
-	}
-	if !createFound {
+	createEvt := state.get(event.StateCreate.Type, "")
+	if createEvt == nil {
 		return nil, fmt.Errorf("the state of %s has no m.room.create event", spaceID)
 	}
+	var create struct {
+		Type json.RawMessage `json:"type"`
+	}
+	if err := json.Unmarshal(createEvt.Content, &create); err != nil {
+		return nil, fmt.Errorf("the m.room.create event of %s is not valid: %w", spaceID, err)
+	}
+	var roomType string
+	_ = json.Unmarshal(create.Type, &roomType)
 	if roomType != string(event.RoomTypeSpace) {
 		return nil, fmt.Errorf("%s is a room, not a space, so it has no children. Use the ID of a space", spaceID)
+	}
+
+	children := map[string]spaceChildEntryModel{}
+	for _, evt := range state.ofType(event.StateSpaceChild.Type) {
+		if *evt.StateKey == "" {
+			continue
+		}
+		if entry, ok := parseSpaceChild(evt.Content); ok {
+			children[*evt.StateKey] = entry
+		}
 	}
 	return children, nil
 }
