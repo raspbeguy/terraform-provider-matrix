@@ -53,7 +53,7 @@ func (p *matrixProvider) Metadata(_ context.Context, _ provider.MetadataRequest,
 
 func (p *matrixProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manage Matrix rooms, spaces, membership, and power levels from a user account.",
+		Description: "Manage Matrix rooms, spaces, membership, power levels, state events, profiles, media and account data from a user account.",
 		Attributes: map[string]schema.Attribute{
 			"homeserver_url": schema.StringAttribute{
 				Description: "Base URL of the homeserver (e.g. https://matrix.org). Falls back to MATRIX_HOMESERVER_URL.",
