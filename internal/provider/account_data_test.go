@@ -314,11 +314,11 @@ func TestWriteAccountData(t *testing.T) {
 		wantRequest string
 	}{
 		{
-			// A number keeps its exact value. encoding/json writes < and > as
-			// \u003c and \u003e, which is the same JSON string.
+			// The content goes out as it is: a number keeps its exact value,
+			// the keys keep their order, and < is not escaped.
 			name:        "global account data",
 			content:     `{"big":12345678901234567890,"a":"<x>"}`,
-			wantRequest: `PUT /_matrix/client/v3/user/@bot:example.com/account_data/com.example.x {"big":12345678901234567890,"a":"\u003cx\u003e"}`,
+			wantRequest: `PUT /_matrix/client/v3/user/@bot:example.com/account_data/com.example.x {"big":12345678901234567890,"a":"<x>"}`,
 		},
 		{
 			name:        "room account data",
